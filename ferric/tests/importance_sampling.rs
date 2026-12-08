@@ -124,3 +124,54 @@ fn indexed_deterministic_observation_filters_user_proposal() {
     assert_eq!(sample.sample.latent, vec![true, true, false]);
     assert!(sample.log_weight.is_finite());
 }
+
+#[test]
+fn proposed_values_are_used_whenever_a_variable_is_evaluated() {
+    make_model! {
+        name lazy_proposal;
+        use ferric::distributions::Bernoulli;
+        use ferric::distributions::Poisson;
+
+        let n : u64 ~ Poisson::new(2.0) max 6;
+        let colours[i of n] : bool ~ Bernoulli::new(0.5);
+        let blue_count : u64 = colours.iter().filter(|&&blue| blue).count() as u64;
+
+        query n;
+        query colours;
+        query blue_count;
+    };
+
+    // Proposes the count and every colour but one.  Evaluating any variable
+    // uses its proposed value, so it does not matter whether `n` or a colour
+    // is evaluated first; the unproposed colour is drawn from its prior.
+    struct ProposeFourColours;
+
+    impl lazy_proposal::Proposer<rand::rngs::ThreadRng> for ProposeFourColours {
+        fn new(_data: &lazy_proposal::ObservedData) -> Self {
+            ProposeFourColours
+        }
+
+        fn propose(&mut self, _rng: &mut rand::rngs::ThreadRng) -> lazy_proposal::Proposal {
+            let mut proposal = lazy_proposal::Proposal::new(0.0);
+            proposal.n = Some(4);
+            proposal.colours = vec![Some(true), Some(true), None, Some(true)];
+            proposal
+        }
+    }
+
+    // log p(n = 4) under Poisson(2) truncated to n <= 6, plus log 0.5 for
+    // each proposed colour.
+    let poisson_pmf =
+        |k: u64| (-2.0f64).exp() * 2.0f64.powi(k as i32) / (1..=k).product::<u64>() as f64;
+    let truncated_mass: f64 = (0..=6).map(poisson_pmf).sum();
+    let expected_log_weight = (poisson_pmf(4) / truncated_mass).ln() + 3.0 * 0.5f64.ln();
+    let model = lazy_proposal::Model {};
+    for ws in model.importance_sampler::<ProposeFourColours>().take(200) {
+        let sample = ws.sample;
+        assert_eq!(sample.n, 4);
+        assert_eq!(sample.colours.len(), 4);
+        assert!(sample.colours[0] && sample.colours[1] && sample.colours[3]);
+        assert_eq!(sample.blue_count, 3 + sample.colours[2] as u64);
+        assert!((ws.log_weight - expected_log_weight).abs() < 1e-9);
+    }
+}

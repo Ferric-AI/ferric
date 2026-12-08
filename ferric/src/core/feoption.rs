@@ -9,7 +9,7 @@
 //!
 //! - [`Unknown`]: not evaluated yet in this world.
 //! - [`Known`]: evaluated, holding its value.
-//! - [`Undefined`]: evaluated, and the variable has no value in this world,
+//! - [`Null`]: evaluated, and the variable is undefined in this world,
 //!   for example a draw from an empty urn.  Like `1/0`, an undefined value can
 //!   be described by a model but never sampled or observed.
 //! - [`FeOption::Evaluating`]: being evaluated right now.  Generated code uses
@@ -18,18 +18,18 @@
 #[doc(hidden)]
 #[derive(Copy)]
 pub enum FeOption<T> {
-    Undefined,
+    Null,
     Unknown,
     Evaluating,
     Known(T),
 }
 
-use FeOption::{Evaluating, Known, Undefined, Unknown};
+use FeOption::{Evaluating, Known, Null, Unknown};
 
 impl<T: Clone> Clone for FeOption<T> {
     fn clone(&self) -> Self {
         match self {
-            Undefined => Undefined,
+            Null => Null,
             Unknown => Unknown,
             Evaluating => Evaluating,
             Known(value) => Known(value.clone()),
@@ -38,24 +38,24 @@ impl<T: Clone> Clone for FeOption<T> {
 }
 
 impl<T> FeOption<T> {
-    /// Returns `true` if the FeOption is an [`Undefined`] value.
+    /// Returns `true` if the FeOption is a [`Null`] value.
     ///
     /// # Examples
     ///
     /// ```
     /// # use ferric::*;
-    /// let x: FeOption<u32> = Undefined;
-    /// assert_eq!(x.is_undefined(), true);
+    /// let x: FeOption<u32> = Null;
+    /// assert_eq!(x.is_null(), true);
     ///
     /// let x: FeOption<u32> = Known(2);
-    /// assert_eq!(x.is_undefined(), false);
+    /// assert_eq!(x.is_null(), false);
     ///
     /// let x: FeOption<u32> = Unknown;
-    /// assert_eq!(x.is_undefined(), false);
+    /// assert_eq!(x.is_null(), false);
     /// ```
     #[inline]
-    pub const fn is_undefined(&self) -> bool {
-        matches!(*self, Undefined)
+    pub const fn is_null(&self) -> bool {
+        matches!(*self, Null)
     }
 
     /// Returns `true` if the FeOption is being evaluated right now.
@@ -87,7 +87,7 @@ impl<T> FeOption<T> {
     /// let x: FeOption<u32> = Known(2);
     /// assert_eq!(x.is_unknown(), false);
     ///
-    /// let x: FeOption<u32> = Undefined;
+    /// let x: FeOption<u32> = Null;
     /// assert_eq!(x.is_unknown(), false);
     /// ```
     #[inline]
@@ -104,7 +104,7 @@ impl<T> FeOption<T> {
     /// let x: FeOption<u32> = Known(2);
     /// assert_eq!(x.is_known(), true);
     ///
-    /// let x: FeOption<u32> = Undefined;
+    /// let x: FeOption<u32> = Null;
     /// assert_eq!(x.is_known(), false);
     ///
     /// let x: FeOption<u32> = Unknown;
@@ -119,7 +119,7 @@ impl<T> FeOption<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the self value equals [`Unknown`], [`Undefined`] or [`FeOption::Evaluating`].
+    /// Panics if the self value equals [`Unknown`], [`Null`] or [`FeOption::Evaluating`].
     ///
     /// # Examples
     ///
@@ -131,7 +131,7 @@ impl<T> FeOption<T> {
     ///
     /// ```should_panic
     /// # use ferric::*;
-    /// let x: FeOption<&str> = Undefined;
+    /// let x: FeOption<&str> = Null;
     /// assert_eq!(x.unwrap(), "air"); // fails
     /// ```
     ///
@@ -143,7 +143,7 @@ impl<T> FeOption<T> {
     pub fn unwrap(self) -> T {
         match self {
             Known(val) => val,
-            Undefined => unwrap_failed_undefined(),
+            Null => unwrap_failed_null(),
             Unknown => unwrap_failed_unknown(),
             Evaluating => unwrap_failed_evaluating(),
         }
@@ -158,7 +158,7 @@ impl<T> FeOption<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the self value equals [`Unknown`], [`Undefined`] or [`FeOption::Evaluating`].
+    /// Panics if the self value equals [`Unknown`], [`Null`] or [`FeOption::Evaluating`].
     ///
     /// # Examples
     ///
@@ -175,7 +175,7 @@ impl<T> FeOption<T> {
     {
         match self {
             Known(val) => val.clone(),
-            Undefined => unwrap_failed_undefined(),
+            Null => unwrap_failed_null(),
             Unknown => unwrap_failed_unknown(),
             Evaluating => unwrap_failed_evaluating(),
         }
@@ -187,8 +187,8 @@ impl<T> FeOption<T> {
 // location so coverage tools can attribute the line correctly.
 #[cold]
 #[track_caller]
-fn unwrap_failed_undefined() -> ! {
-    panic!("called `FeOption::unwrap()` on an `Undefined` value")
+fn unwrap_failed_null() -> ! {
+    panic!("called `FeOption::unwrap()` on a `Null` value")
 }
 
 #[cold]
@@ -208,13 +208,13 @@ mod tests {
     use super::*;
 
     fn all_states() -> [FeOption<u32>; 4] {
-        [Undefined, Unknown, Evaluating, Known(7)]
+        [Null, Unknown, Evaluating, Known(7)]
     }
 
     #[test]
     fn each_predicate_matches_exactly_one_state() {
         let [d, u, e, k] = all_states();
-        assert!(d.is_undefined() && !u.is_undefined() && !e.is_undefined() && !k.is_undefined());
+        assert!(d.is_null() && !u.is_null() && !e.is_null() && !k.is_null());
         assert!(!d.is_unknown() && u.is_unknown() && !e.is_unknown() && !k.is_unknown());
         assert!(
             !d.is_evaluating() && !u.is_evaluating() && e.is_evaluating() && !k.is_evaluating()
@@ -229,9 +229,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "called `FeOption::unwrap()` on an `Undefined` value")]
+    #[should_panic(expected = "called `FeOption::unwrap()` on a `Null` value")]
     fn unwrap_undefined_panics() {
-        let d: FeOption<u32> = Undefined;
+        let d: FeOption<u32> = Null;
         let _ = d.unwrap();
     }
 
@@ -258,9 +258,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "called `FeOption::unwrap()` on an `Undefined` value")]
+    #[should_panic(expected = "called `FeOption::unwrap()` on a `Null` value")]
     fn unwrap_clone_undefined_panics() {
-        let d: FeOption<Vec<i32>> = Undefined;
+        let d: FeOption<Vec<i32>> = Null;
         let _ = d.unwrap_clone();
     }
 
@@ -286,12 +286,12 @@ mod tests {
             let copied = state;
             let cloned = state.clone();
             assert_eq!(copied.is_known(), cloned.is_known());
-            assert_eq!(copied.is_undefined(), cloned.is_undefined());
+            assert_eq!(copied.is_null(), cloned.is_null());
             assert_eq!(copied.is_unknown(), cloned.is_unknown());
             assert_eq!(copied.is_evaluating(), cloned.is_evaluating());
         }
-        let vecs: [FeOption<Vec<i32>>; 4] = [Undefined, Unknown, Evaluating, Known(vec![1, 2])];
-        assert!(vecs[0].clone().is_undefined());
+        let vecs: [FeOption<Vec<i32>>; 4] = [Null, Unknown, Evaluating, Known(vec![1, 2])];
+        assert!(vecs[0].clone().is_null());
         assert!(vecs[1].clone().is_unknown());
         assert!(vecs[2].clone().is_evaluating());
         assert_eq!(vecs[3].clone().unwrap(), vec![1, 2]);

@@ -16,9 +16,11 @@ All notable changes to this project will be documented in this file.
 - A proposal that gives a value to an undefined variable, or to a cell past
   its index bound, now panics with a message naming the variable instead of
   an index-out-of-bounds error.
-- Fixed user-proposal importance sampling pinning variables in an order that
-  changed between builds; a proposed index bound is now always pinned before
-  the cells it sizes.
+- User-proposal importance sampling now reads a proposed value whenever it
+  evaluates that variable, instead of writing every proposed value into the
+  world first. Previously a proposed index bound could be written after the
+  cells it sizes, in an order that changed between builds, so those cells
+  were sized by a prior draw of the bound.
 
 ## [0.2.1] - 2026-05-10
 

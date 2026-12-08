@@ -262,7 +262,7 @@ pub mod distributions;
 #[doc(hidden)]
 pub use self::core::FeOption;
 #[doc(hidden)]
-pub use FeOption::{Known, Undefined, Unknown};
+pub use FeOption::{Known, Null, Unknown};
 
 /// Mask-aware equality for generated observation checks.
 ///

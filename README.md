@@ -139,7 +139,9 @@ generates a small proposer API.  Each model module includes:
 
 The proposal's `log_prob` must be the joint log probability of every value supplied in the
 proposal.  A field left as `None` means the proposer leaves that value unknown, so it is
-drawn from the model prior.  Ferric computes the sample
+drawn from the model prior.  Whenever Ferric evaluates a proposed variable, it uses the
+proposed value instead of sampling, so a proposal can give values to a count and to the
+cells it sizes without any ordering concerns.  Ferric computes the sample
 weight as `log p_model(proposed values) - log q(proposed values) + log p(observations | world)`.
 For diagnostics, `importance_sampler_debug::<P>(n)` traces the first `n` worlds, printing
 the proposal, model-prior terms for proposed values, observed likelihood terms, sampled

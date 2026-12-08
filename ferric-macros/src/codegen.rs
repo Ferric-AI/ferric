@@ -28,9 +28,9 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
     // Iterate constants and variables in declaration order, never HashMap
     // order, so generated code is the same on every build.  For variables it
-    // also matters for correctness: `apply_proposal` must pin an index bound
-    // before the cells it sizes, and analysis guarantees bounds are declared
-    // first.
+    // also matters for correctness: observed values are pinned up front, and
+    // an observed index bound must be pinned before the observed cells it
+    // sizes.  Analysis guarantees bounds are declared first.
     let mut ordered_consts: Vec<&ConstantIR> = ir.consts.values().collect();
     ordered_consts.sort_by_key(|konst| konst.order);
     let ordered_variables = variables_in_declaration_order(&ir.variables);
@@ -70,7 +70,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut importance_det_observation_checks = Vec::<TokenStream>::new();
     let mut proposal_fields = Vec::<TokenStream>::new();
     let mut proposal_inits = Vec::<TokenStream>::new();
-    let mut proposal_pin_stmts = Vec::<TokenStream>::new();
+    let mut proposed_value_methods = Vec::<TokenStream>::new();
     let mut proposal_prior_log_terms = Vec::<TokenStream>::new();
     let mut trace_proposal_fields = Vec::<TokenStream>::new();
     let mut trace_sample_fields = Vec::<TokenStream>::new();
@@ -127,7 +127,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             } else {
                 proposal_inits.push(quote! { #proposal_ident: Vec::new(), });
             }
-            proposal_pin_stmts.push(proposal_pin_stmt(variable, &ir.variables, &ir.consts));
+            proposed_value_methods.push(proposed_value_method(variable));
             proposal_prior_log_terms.push(proposal_prior_log_term(
                 variable,
                 &ir.variables,
@@ -320,9 +320,12 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             /// `log_prob` is the proposal log-density/log-probability for all
             /// values supplied in this proposal.  A field left as `None` (or
             /// omitted from an indexed vector) means the value is unknown, so
-            /// it is drawn from the model prior.  A Ferric variable never has
-            /// the value `None`.  Leave a variable as `None` wherever it is
-            /// undefined, and propose no cells past an index bound.
+            /// it is drawn from the model prior.  Whenever the world evaluates a
+            /// proposed variable it uses the proposed value instead of
+            /// sampling, so the order of evaluation does not matter.  A Ferric
+            /// variable never has the value `None`.  Leave a variable as `None`
+            /// wherever it is undefined, and propose no cells past an index
+            /// bound.
             pub struct Proposal {
                 pub log_prob: f64,
                 #(#proposal_fields)*
@@ -518,8 +521,8 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             P: Proposer<R>,
         {
             self.reset_for_importance();
-            let proposal = proposer.propose(&mut self.rng);
-            self.apply_proposal(&proposal);
+            let proposal = std::sync::Arc::new(proposer.propose(&mut self.rng));
+            self.__ferric_proposal = Some(proposal.clone());
             #(#importance_observed_pin_stmts)*
 
             let mut log_weight = -proposal.log_prob;
@@ -546,12 +549,12 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             P: Proposer<R>,
         {
             self.reset_for_importance();
-            let proposal = proposer.propose(&mut self.rng);
+            let proposal = std::sync::Arc::new(proposer.propose(&mut self.rng));
+            self.__ferric_proposal = Some(proposal.clone());
             println!("Ferric importance sample trace #{}", trace_index);
             println!("proposal:");
             println!("  log_prob = {:.12}", proposal.log_prob);
             #(#trace_proposal_fields)*
-            self.apply_proposal(&proposal);
             #(#importance_observed_pin_stmts)*
 
             let mut log_weight = -proposal.log_prob;
@@ -639,6 +642,11 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
             pub struct World<R> {
                 rng: R,
+                /// The proposal being used by the current importance sample.
+                /// Evaluating a proposed variable reads its value from here
+                /// instead of sampling it, so variables can be evaluated in
+                /// any order.
+                __ferric_proposal: Option<std::sync::Arc<Proposal>>,
                 #(#const_world_fields)*
                 #(#var_fields)*
                 #(#bound_log_cum_fields)*
@@ -657,6 +665,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 pub fn new(rng: R, #(#const_new_params)* #(#obs_new_params)*) -> World<R> {
                     World {
                         rng: rng,
+                        __ferric_proposal: None,
                         #(#const_new_inits)*
                         #(#var_inits)*
                         #(#bound_log_cum_inits)*
@@ -665,6 +674,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 }
 
                 pub fn reset(&mut self) {
+                    self.__ferric_proposal = None;
                     #(#reset_stmts)*
                     #(#bound_log_cum_reset_stmts)*
                 }
@@ -676,6 +686,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 ///
                 /// Used by importance sampling.
                 fn reset_for_weighted(&mut self) {
+                    self.__ferric_proposal = None;
                     #(#reset_for_weighted_stmts)*
                     #(#bound_log_cum_reset_stmts)*
                     #(#weighted_pin_stmts)*
@@ -683,6 +694,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
                 /// Resets the world before user-proposal importance sampling.
                 fn reset_for_importance(&mut self) {
+                    self.__ferric_proposal = None;
                     #(#reset_for_weighted_stmts)*
                     #(#bound_log_cum_reset_stmts)*
                 }
@@ -705,9 +717,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 #weighted_sample_method
                 #importance_sample_method
 
-                fn apply_proposal(&mut self, proposal: &Proposal) {
-                    #(#proposal_pin_stmts)*
-                }
+                #(#proposed_value_methods)*
 
                 #active_eval_method
 
@@ -782,89 +792,29 @@ fn bound_log_cum_field_ident(variable: &VariableIR) -> Ident {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn proposal_pin_stmt(
-    variable: &VariableIR,
-    variables: &HashMap<String, VariableIR>,
-    consts: &HashMap<String, ConstantIR>,
-) -> TokenStream {
-    let var_ident = format_ident!("var_{}", variable.var_ident);
-    let proposal_ident = &variable.var_ident;
-
-    if variable.indices.is_empty() {
-        return quote! {
-            if let Some(__ferric_proposed_value) = proposal.#proposal_ident.as_ref() {
-                self.#var_ident = FeOption::Known(__ferric_proposed_value.clone());
-            }
-        };
+/// A method returning the value the current proposal gives one cell of a
+/// proposed variable, or `None` when there is no proposal or it leaves that
+/// cell unknown.  Evaluation calls it before sampling, so a proposed value is
+/// used whenever the variable is first evaluated, whatever the order.
+fn proposed_value_method(variable: &VariableIR) -> TokenStream {
+    let method = proposed_value_ident(variable);
+    let field = &variable.var_ident;
+    let base = &variable.type_ident;
+    let indices = index_idents(variable);
+    let params: Vec<_> = indices.iter().map(|ident| quote! { #ident: u64 }).collect();
+    let mut lookup = quote! { self.__ferric_proposal.as_ref().map(|proposal| &proposal.#field) };
+    for idx in &indices {
+        lookup = quote! { #lookup.and_then(|cells| cells.get(#idx as usize)) };
     }
-
-    let init_cache = cache_initializer_for_variable(variable, variables, consts);
-    let loops = proposal_pin_loop(0, variable, quote! { &proposal.#proposal_ident });
     quote! {
-        if !proposal.#proposal_ident.is_empty() {
-            if self.#var_ident.is_unknown() {
-                let cache = #init_cache;
-                self.#var_ident = FeOption::Known(cache);
-            }
-            {
-                let cache = match &mut self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Undefined | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                #loops
-            }
+        fn #method(&self, #(#params),*) -> Option<#base> {
+            #lookup.and_then(|value| value.clone())
         }
     }
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn proposal_pin_loop(
-    level: usize,
-    variable: &VariableIR,
-    proposal_ref: TokenStream,
-) -> TokenStream {
-    if level == variable.indices.len() {
-        let access = indexed_access(quote! { cache }, variable);
-        let label = cell_label(variable);
-        let mut checks = Vec::<TokenStream>::new();
-        let mut container = quote! { cache };
-        for (lvl, index) in variable.indices.iter().enumerate() {
-            let idx = index_ident(variable, lvl);
-            let index_name = idx.to_string();
-            let bound_name = index.upper_ident.to_string();
-            checks.push(quote! {
-                if (#idx as usize) >= #container.len() {
-                    panic!(
-                        "Ferric proposal gives `{}` a value, but that cell does not exist in this world: index `{}` must be below `{}` = {}. Leave cells past the bound out of the proposal.",
-                        #label,
-                        #index_name,
-                        #bound_name,
-                        #container.len()
-                    );
-                }
-            });
-            container = quote! { #container[#idx as usize] };
-        }
-        return quote! {
-            if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
-                #(#checks)*
-                #access = FeOption::Known(__ferric_proposed_value.clone());
-            }
-        };
-    }
-
-    let zero_idx = loop_ident(level);
-    let idx = index_ident(variable, level);
-    let item = format_ident!("__ferric_proposal_item_{}", level);
-    let inner = proposal_pin_loop(level + 1, variable, quote! { #item });
-    quote! {
-        for (#zero_idx, #item) in (#proposal_ref).iter().enumerate() {
-            let #idx = #zero_idx as u64;
-            let _ = #idx;
-            #inner
-        }
-    }
+fn proposed_value_ident(variable: &VariableIR) -> Ident {
+    format_ident!("__ferric_proposed_{}", variable.var_ident)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -903,7 +853,7 @@ fn indexed_observed_pin_stmt(
             }
             let cache = match &mut self.#var_ident {
                 FeOption::Known(cache) => cache,
-                FeOption::Undefined | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
+                FeOption::Null | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
                 FeOption::Unknown => unreachable!("indexed cache was initialized above"),
             };
             #loops
@@ -1155,6 +1105,39 @@ fn observation_matches(
     }
 }
 
+// Checks, at one proposed cell, that every index is below its bound in this
+// world, so a proposal cannot give a value to a cell that does not exist.
+// Index names are in scope where these checks are generated.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn proposal_cell_bound_checks(
+    variable: &VariableIR,
+    variables: &HashMap<String, VariableIR>,
+    consts: &HashMap<String, ConstantIR>,
+) -> TokenStream {
+    let label = cell_label(variable);
+    let checks = variable.indices.iter().enumerate().map(|(lvl, index)| {
+        let idx = index_ident(variable, lvl);
+        let index_name = idx.to_string();
+        let bound_name = index.upper_ident.to_string();
+        let bound = bound_expr(&index.upper_ident, variables, consts);
+        quote! {
+            {
+                let __ferric_bound = #bound;
+                if #idx >= (__ferric_bound as u64) {
+                    panic!(
+                        "Ferric proposal gives `{}` a value, but that cell does not exist in this world: index `{}` must be below `{}` = {}. Leave cells past the bound out of the proposal.",
+                        #label,
+                        #index_name,
+                        #bound_name,
+                        __ferric_bound
+                    );
+                }
+            }
+        }
+    });
+    quote! { #(#checks)* }
+}
+
 // A proposer may only give values to variables that exist in the world it
 // builds.  Index names are in scope where this panic is generated.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1269,6 +1252,7 @@ fn proposal_prior_log_loop(
     if level == variable.indices.len() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
         let idx_args = index_idents(variable);
+        let bound_checks = proposal_cell_bound_checks(variable, variables, consts);
         let dist = bind_dist(
             variable,
             quote! { self.#eval_dist(#(#idx_args),*) },
@@ -1288,6 +1272,7 @@ fn proposal_prior_log_loop(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
+                #bound_checks
                 #dist
                 log_weight += #log_prob_expr;
             }
@@ -1297,7 +1282,6 @@ fn proposal_prior_log_loop(
     let zero_idx = loop_ident(level);
     let idx = index_ident(variable, level);
     let item = format_ident!("__ferric_proposal_log_item_{}", level);
-    let bound = bound_expr(&variable.indices[level].upper_ident, variables, consts);
     let inner = proposal_prior_log_loop(
         level + 1,
         variable,
@@ -1310,9 +1294,6 @@ fn proposal_prior_log_loop(
         for (#zero_idx, #item) in (#proposal_ref).iter().enumerate() {
             let #idx = #zero_idx as u64;
             let _ = #idx;
-            if #idx >= #bound {
-                break;
-            }
             #inner
         }
     }
@@ -1405,6 +1386,7 @@ fn trace_proposal_prior_log_loop(
     if level == variable.indices.len() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
         let idx_args = index_idents(variable);
+        let bound_checks = proposal_cell_bound_checks(variable, variables, consts);
         let dist = bind_dist(
             variable,
             quote! { self.#eval_dist(#(#idx_args),*) },
@@ -1425,6 +1407,7 @@ fn trace_proposal_prior_log_loop(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
+                #bound_checks
                 #dist
                 let __ferric_term = #log_prob_expr;
                 log_weight += __ferric_term;
@@ -1444,7 +1427,6 @@ fn trace_proposal_prior_log_loop(
     let zero_idx = loop_ident(level);
     let idx = index_ident(variable, level);
     let item = format_ident!("__ferric_trace_proposal_log_item_{}", level);
-    let bound = bound_expr(&variable.indices[level].upper_ident, variables, consts);
     let inner = trace_proposal_prior_log_loop(
         level + 1,
         variable,
@@ -1457,9 +1439,6 @@ fn trace_proposal_prior_log_loop(
         for (#zero_idx, #item) in (#proposal_ref).iter().enumerate() {
             let #idx = #zero_idx as u64;
             let _ = #idx;
-            if #idx >= #bound {
-                break;
-            }
             #inner
         }
     }
@@ -1644,18 +1623,50 @@ fn eval_methods_for(
         } else {
             quote! { dist.sample(&mut self.rng) }
         };
+        // A proposed variable takes the proposal's value when it has one and
+        // is sampled otherwise.  A variable that can be undefined still runs
+        // its dependency first, since a proposed value never makes it defined
+        // (the proposal's prior term reports that mistake).
+        let (proposed, value_or_sample) = if variable.is_observed {
+            (quote! {}, quote! { { #sample_expr } })
+        } else {
+            let proposed_ident = proposed_value_ident(variable);
+            (
+                quote! { let __ferric_proposed = self.#proposed_ident(#(#scoped_indices),*); },
+                quote! {
+                    match __ferric_proposed {
+                        Some(value) => value,
+                        None => { #sample_expr }
+                    }
+                },
+            )
+        };
         if variable.is_nullable {
             quote! {
-                match self.#eval_dist_ident(#(#scoped_indices),*) {
-                    Some(dist) => Some({ #sample_expr }),
-                    None => None,
+                {
+                    #proposed
+                    match self.#eval_dist_ident(#(#scoped_indices),*) {
+                        Some(dist) => Some(#value_or_sample),
+                        None => None,
+                    }
                 }
             }
-        } else {
+        } else if variable.is_observed {
             quote! {
                 {
                     let dist = self.#eval_dist_ident(#(#scoped_indices),*);
                     #sample_expr
+                }
+            }
+        } else {
+            let proposed_ident = proposed_value_ident(variable);
+            quote! {
+                match self.#proposed_ident(#(#scoped_indices),*) {
+                    Some(value) => value,
+                    None => {
+                        let dist = self.#eval_dist_ident(#(#scoped_indices),*);
+                        #sample_expr
+                    }
                 }
             }
         }
@@ -1670,18 +1681,18 @@ fn eval_methods_for(
     let (known_ret, undefined_arm, store) = if variable.is_nullable {
         (
             quote! { Some(value.clone()) },
-            quote! { FeOption::Undefined => return None, },
+            quote! { FeOption::Null => return None, },
             quote! {
                 match &computed {
                     Some(value) => FeOption::Known(value.clone()),
-                    None => FeOption::Undefined,
+                    None => FeOption::Null,
                 }
             },
         )
     } else {
         (
             quote! { value.clone() },
-            quote! { FeOption::Undefined => unreachable!("only variables that can be undefined are cached as undefined"), },
+            quote! { FeOption::Null => unreachable!("only variables that can be undefined are cached as undefined"), },
             quote! { FeOption::Known(computed.clone()) },
         )
     };
