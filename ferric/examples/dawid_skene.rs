@@ -46,10 +46,12 @@
 //   to the prevalence prior's pseudo-counts plus the item's votes, then
 //   prevalence and each confusion row are drawn from Dirichlets with the
 //   prior's pseudo-counts plus the counts implied by the proposed classes.
-// - Importance sampling with AnnotatorCountProposer: as above, but in one
-//   pass of counting it first estimates each annotator's confusion matrix
-//   from their labels against the vote counts, and draws each item's class
-//   from the probabilities those estimates give its labels.
+// - Importance sampling with CountProposer: every variable is drawn from
+//   counts of the observed votes, independently of the other proposed
+//   values.  Each item's class is drawn as above.  Prevalence is drawn from
+//   Dirichlet(prior + each item's vote share), and each annotator's
+//   confusion row for class c from Dirichlet(prior row + the vote shares for
+//   c of the items that annotator labelled, counted at the label given).
 // - Importance sampling with DawidSkeneProposer, the EM sweep.  new() runs the Dawid-Skene
 //   EM algorithm once on the observed labels, giving each item a soft
 //   assignment over its true class.  propose() then visits the items in order
@@ -627,37 +629,6 @@ fn vote_count_probs(
         .collect()
 }
 
-/// Class probabilities from counts in one pass, with no iteration:
-/// 1. Each item's vote counts plus the prevalence prior give a soft class
-///    assignment.
-/// 2. Counting each annotator's labels against those soft assignments, plus
-///    the confusion prior's pseudo-counts, gives each annotator's confusion
-///    estimate; summing the soft assignments plus the prevalence prior gives
-///    the prevalence estimate.
-/// 3. Each item's class probability is proportional to the prevalence
-///    estimate times the confusion estimates of the labels it received.
-fn annotator_count_probs(
-    hyper: Hyperparameters,
-    num_annotators: usize,
-    labels_by_item: &[Vec<(usize, usize)>],
-) -> Vec<Vec<f64>> {
-    let soft = vote_count_probs(hyper, num_annotators, labels_by_item);
-    let mut counts = Counts::prior(hyper, num_annotators);
-    for (weights, item_labels) in soft.iter().zip(labels_by_item) {
-        counts.add_item(weights, item_labels, 1.0);
-    }
-    let prevalence = normalize(counts.prevalence);
-    let confusion: Vec<Vec<Vec<f64>>> = counts
-        .confusion
-        .into_iter()
-        .map(|rows| rows.into_iter().map(normalize).collect())
-        .collect();
-    labels_by_item
-        .iter()
-        .map(|item_labels| item_class_probs(item_labels, &prevalence, &confusion))
-        .collect()
-}
-
 /// Simple importance sampling proposal from vote counts: each item's true
 /// class is drawn independently with probabilities proportional to the
 /// prevalence prior's pseudo-counts plus the item's votes, one count for
@@ -674,19 +645,94 @@ impl dawid_skene::Proposer<ThreadRng> for PseudoCountProposer {
     }
 }
 
-/// Importance sampling proposal from annotator counts: like
-/// [`PseudoCountProposer`], but each item's class probabilities also weigh
-/// every label by how often its annotator agrees with the vote counts (see
-/// `annotator_count_probs`), so reliable annotators count for more.
-pub struct AnnotatorCountProposer(IndependentClassProposer);
+/// Importance sampling proposal that draws every variable from Dirichlets
+/// whose pseudo-counts are the prior plus counts taken from the observed
+/// votes, independently of each other:
+/// - Each item's vote share `s_i(c) = (1/K + votes for c on item i) /
+///   (1 + votes on item i)` is its soft class assignment, and its true class
+///   is drawn from it, which is the same as drawing a class probability
+///   vector from Dirichlet(1/K + votes) and then a class from that vector.
+/// - Prevalence ~ Dirichlet(1/K + sum over items of s_i(c)): each item adds
+///   one soft count, split over the classes by its vote share.
+/// - Confusion row (annotator j, class c) ~ Dirichlet(prior row + counts),
+///   where label l's count is the sum of s_i(c) over the labels l that j gave
+///   to items i.
+///
+/// None of these depend on the other proposed values, so the proposal density
+/// is the product of the item, prevalence and confusion row densities.
+pub struct CountProposer {
+    item_dists: Vec<Categorical>,
+    prevalence_dist: Dirichlet,
+    confusion_dists: Vec<Vec<Dirichlet>>,
+}
 
-impl dawid_skene::Proposer<ThreadRng> for AnnotatorCountProposer {
+impl dawid_skene::Proposer<ThreadRng> for CountProposer {
     fn new(data: &dawid_skene::ObservedData) -> Self {
-        Self(IndependentClassProposer::new(data, annotator_count_probs))
+        let hyper = Hyperparameters {
+            num_classes: data.num_classes as usize,
+            expected_correctness: data.expected_correctness,
+            concentration: data.concentration,
+        };
+        let num_annotators = data.num_annotators as usize;
+        let labels_by_item = labels_by_item(data.num_items as usize, &observed_triples(data));
+        let shares = vote_count_probs(hyper, num_annotators, &labels_by_item);
+        let mut counts = Counts::prior(hyper, num_annotators);
+        for (weights, item_labels) in shares.iter().zip(&labels_by_item) {
+            counts.add_item(weights, item_labels, 1.0);
+        }
+        Self {
+            item_dists: shares
+                .into_iter()
+                .map(|probs| Categorical::new(probs).unwrap())
+                .collect(),
+            prevalence_dist: Dirichlet::new(counts.prevalence).unwrap(),
+            confusion_dists: counts
+                .confusion
+                .into_iter()
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| Dirichlet::new(row).unwrap())
+                        .collect()
+                })
+                .collect(),
+        }
     }
 
     fn propose(&mut self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
-        self.0.propose(rng)
+        let mut log_prob = 0.0;
+        let true_label: Vec<usize> = self
+            .item_dists
+            .iter()
+            .map(|dist| {
+                let class = dist.sample(rng);
+                log_prob += <Categorical as Distribution<ThreadRng>>::log_prob(dist, &class);
+                class
+            })
+            .collect();
+        let prevalence = self.prevalence_dist.sample(rng);
+        log_prob +=
+            <Dirichlet as Distribution<ThreadRng>>::log_prob(&self.prevalence_dist, &prevalence);
+        let confusion: Vec<Vec<Vec<f64>>> = self
+            .confusion_dists
+            .iter()
+            .map(|rows| {
+                rows.iter()
+                    .map(|dist| {
+                        let row = dist.sample(rng);
+                        log_prob += <Dirichlet as Distribution<ThreadRng>>::log_prob(dist, &row);
+                        row
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut proposal = dawid_skene::Proposal::new(log_prob);
+        proposal.prevalence = Some(prevalence);
+        proposal.confusion = confusion
+            .into_iter()
+            .map(|rows| rows.into_iter().map(Some).collect())
+            .collect();
+        proposal.true_label = true_label.into_iter().map(Some).collect();
+        proposal
     }
 }
 
@@ -1122,7 +1168,7 @@ pub fn evaluate(
         .collect();
     let mut lw = MethodScores::new("likelihood weighting");
     let mut simple = MethodScores::new("IS, vote counts");
-    let mut annotator = MethodScores::new("IS, annotator counts");
+    let mut counts = MethodScores::new("IS, counts");
     let mut is = MethodScores::new("IS, EM sweep");
     let mut majority = MethodScores::new("majority vote");
     let mut em = MethodScores::new("Dawid-Skene EM");
@@ -1138,8 +1184,8 @@ pub fn evaluate(
             &run_importance_sampling::<PseudoCountProposer>(&dataset, num_samples),
             &checkpoints,
         );
-        annotator.add_run(
-            &run_importance_sampling::<AnnotatorCountProposer>(&dataset, num_samples),
+        counts.add_run(
+            &run_importance_sampling::<CountProposer>(&dataset, num_samples),
             &checkpoints,
         );
         is.add_run(
@@ -1151,7 +1197,7 @@ pub fn evaluate(
     }
     Evaluation {
         checkpoints,
-        samplers: vec![lw, simple, annotator, is],
+        samplers: vec![lw, simple, counts, is],
         baselines: vec![majority, em],
         num_labels,
     }
@@ -1282,7 +1328,7 @@ impl Evaluation {
         let legend = [
             ("IS, EM sweep", "#1f77b4", ""),
             ("IS, vote counts", "#ff7f0e", ""),
-            ("IS, annotator counts", "#9467bd", ""),
+            ("IS, counts", "#9467bd", ""),
             ("likelihood weighting", "#d62728", ""),
             ("Dawid-Skene EM", "#2ca02c", "6,4"),
             ("majority vote", "#7f7f7f", "6,4"),
@@ -1448,8 +1494,8 @@ fn main() {
             importance_sampling_posterior::<PseudoCountProposer>(&small, num_samples),
         ),
         (
-            "IS, annotator counts",
-            importance_sampling_posterior::<AnnotatorCountProposer>(&small, num_samples),
+            "IS, counts",
+            importance_sampling_posterior::<CountProposer>(&small, num_samples),
         ),
         (
             "IS, EM sweep",

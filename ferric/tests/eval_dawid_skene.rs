@@ -1,7 +1,7 @@
 // Copyright 2022 The Ferric AI Project Developers
 // Evaluation suite: Dawid-Skene on 100 data sets simulated from the prior
 // (10 annotators, 100 items, 3 labels per item).  Likelihood weighting and
-// importance sampling with the vote count, annotator count and EM sweep
+// importance sampling with the vote count, count and EM sweep
 // proposers are scored, as samples accumulate, by the probability
 // they give each item's true class, against majority vote and Dawid-Skene EM.
 // Writes target/eval/dawid_skene.csv and target/eval/dawid_skene.svg.  Too
@@ -26,7 +26,7 @@ fn dawid_skene_true_class_probability_over_simulated_data_sets() {
         3,
     );
     let last = evaluation.checkpoints.len() - 1;
-    let [lw, simple, annotator, is] = &evaluation.samplers[..] else {
+    let [lw, simple, counts, is] = &evaluation.samplers[..] else {
         panic!("expected four samplers")
     };
     let [majority, em] = &evaluation.baselines[..] else {
@@ -38,7 +38,7 @@ fn dawid_skene_true_class_probability_over_simulated_data_sets() {
     for (other, index) in [
         (lw, last),
         (simple, last),
-        (annotator, last),
+        (counts, last),
         (majority, 0),
         (em, 0),
     ] {
