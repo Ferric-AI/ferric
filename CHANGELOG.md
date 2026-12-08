@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added a Dawid-Skene annotator model example, with three importance sampling
+  proposers, two simple count-based ones and one built from a run of
+  Dawid-Skene EM, checked against the exact posterior. The evaluation suite
+  scores them, likelihood weighting, majority vote and EM on 100 simulated data sets by the probability given to each
+  item's true class, with effective sample size and runtime.
+- Added an evaluation suite for runs too slow for CI: ignored tests in
+  `ferric/tests/eval_*.rs`, run with `cargo eval`.
+
 - Added undefined variables. Ending a dependency, or one of its branches, with
   `None` makes the variable undefined in that world, as in
   `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.
