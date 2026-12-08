@@ -31,16 +31,22 @@
 //   Each label is one (item, annotator, class) triple, so annotators can label
 //   any subset of items.
 //
-// Data, as in PPL Bench: prevalence and confusion are drawn from the prior,
-// every item gets labels from `labels_per_item` distinct annotators chosen
-// uniformly, and the items are split into a training half, which the model
-// observes, and a held-out test half.
+// Data: prevalence and confusion are drawn from the prior, and every item
+// gets labels from `labels_per_item` distinct annotators chosen uniformly.
+// The default hyperparameters (3 classes, expected correctness 0.8,
+// concentration 10) are those of PPL Bench's crowdsourced annotation model
+// (Kulkarni et al. 2020, arXiv:2010.08886).
 //
 // Inference:
 // - Likelihood weighting draws every latent variable from its prior and
-//   weights by the probability of all the training labels.  Its effective
-//   sample size (ESS) collapses as the number of labels grows.
-// - Importance sampling uses DawidSkeneProposer.  new() runs the Dawid-Skene
+//   weights by the probability of all the labels.  Its effective sample size
+//   (ESS) collapses as the number of labels grows.
+// - Importance sampling with PseudoCountProposer, the simple proposal: each
+//   item's true class is drawn independently with probabilities proportional
+//   to the prevalence prior's pseudo-counts plus the item's votes, then
+//   prevalence and each confusion row are drawn from Dirichlets with the
+//   prior's pseudo-counts plus the counts implied by the proposed classes.
+// - Importance sampling with DawidSkeneProposer, the EM sweep.  new() runs the Dawid-Skene
 //   EM algorithm once on the observed labels, giving each item a soft
 //   assignment over its true class.  propose() then visits the items in order
 //   and draws each true_label from its collapsed conditional, with prevalence
@@ -50,21 +56,20 @@
 //   conditionals given the proposed true labels.  Because those conditionals
 //   are exact, the importance weight reduces to
 //   p(true_label, labels) / q(true_label).
-// - Collapsed Gibbs sampling, written in plain Rust here, is the reference:
-//   each sweep resamples every true label from its exact conditional given the
-//   others, then draws prevalence and confusion given the true labels.
 //
-// Evaluation, as in PPL Bench: the predictive log likelihood (PLL) of the
-// held-out labels after n samples,
-//   PLL(n) = log( sum_i w_i p(test labels | prevalence_i, confusion_i) / sum_i w_i ),
-// where each test item's true label is summed out and w_i are the importance
-// weights (all equal for Gibbs).  A sampler that targets the posterior well
-// reaches the same PLL as the reference, and the number of samples it needs
-// to get there measures its efficiency.  PPL Bench runs several trials and
-// reports their min, mean and max.
+// Evaluation: simulate many data sets from the prior, and score each method
+// by the mean, over items, of the log probability it gives the item's true
+// label.  Because the data come from the prior, the exact posterior gets the
+// best expected score of any method (the log score is a proper scoring
+// rule), so a higher score means a closer posterior.  The samplers' estimate
+// of P(true_label[item] = c | labels) averages, over the weighted samples,
+// the exact conditional of the item's class given that sample's prevalence
+// and confusion, which is never zero.  Majority vote, with every annotator
+// taken to be right with the prior's expected correctness, and the
+// Dawid-Skene EM posterior are the baselines.
 //
 // A small run also enumerates every assignment of true labels to get the
-// exact posterior, and checks both weighted samplers against it.
+// exact posterior, and checks every sampler against it.
 //
 //   cargo run --release -p ferric --example dawid_skene
 
@@ -164,8 +169,8 @@ impl Hyperparameters {
     }
 }
 
-/// Training labels for the model, held-out test items, and the parameters
-/// they were simulated from.
+/// Labels for the model, and the true classes and parameters they were
+/// simulated from.
 pub struct Dataset {
     pub hyper: Hyperparameters,
     pub num_annotators: usize,
@@ -173,8 +178,7 @@ pub struct Dataset {
     pub label_item: Vec<u64>,
     pub label_annotator: Vec<u64>,
     pub label: Vec<usize>,
-    /// Each held-out item's (annotator, label) pairs.
-    pub test_items: Vec<Vec<(usize, usize)>>,
+    pub true_label: Vec<usize>,
     pub true_prevalence: Vec<f64>,
     /// `true_confusion[annotator][true_class][label]`.
     pub true_confusion: Vec<Vec<Vec<f64>>>,
@@ -195,7 +199,7 @@ impl Dataset {
         }
     }
 
-    /// The training labels as (item, annotator, label) triples.
+    /// The labels as (item, annotator, label) triples.
     pub fn triples(&self) -> Vec<(usize, usize, usize)> {
         self.label_item
             .iter()
@@ -206,16 +210,14 @@ impl Dataset {
     }
 }
 
-/// Simulates a data set as PPL Bench does: prevalence and confusion from the
-/// prior, a true class for every item, and labels from `labels_per_item`
-/// distinct annotators per item.  The first `num_train_items` items are the
-/// training set and the remaining `num_test_items` are held out.
+/// Simulates a data set from the prior: prevalence and confusion, a true
+/// class for every item, and labels from `labels_per_item` distinct
+/// annotators per item.
 pub fn simulate(
     seed: u64,
     hyper: Hyperparameters,
     num_annotators: usize,
-    num_train_items: usize,
-    num_test_items: usize,
+    num_items: usize,
     labels_per_item: usize,
 ) -> Dataset {
     assert!(labels_per_item <= num_annotators);
@@ -237,9 +239,11 @@ pub fn simulate(
         .collect();
     let prevalence_dist = Categorical::new(prevalence.clone()).unwrap();
 
-    let mut items = Vec::with_capacity(num_train_items + num_test_items);
-    for _ in 0..num_train_items + num_test_items {
+    let mut items = Vec::with_capacity(num_items);
+    let mut true_label = Vec::with_capacity(num_items);
+    for _ in 0..num_items {
         let truth = prevalence_dist.sample(&mut rng);
+        true_label.push(truth);
         let mut annotators: Vec<usize> = (0..num_annotators).collect();
         let mut item_labels = Vec::with_capacity(labels_per_item);
         for slot in 0..labels_per_item {
@@ -253,7 +257,6 @@ pub fn simulate(
         }
         items.push(item_labels);
     }
-    let test_items = items.split_off(num_train_items);
 
     let mut label_item = Vec::new();
     let mut label_annotator = Vec::new();
@@ -269,11 +272,11 @@ pub fn simulate(
     Dataset {
         hyper,
         num_annotators,
-        num_items: num_train_items,
+        num_items,
         label_item,
         label_annotator,
         label,
-        test_items,
+        true_label,
         true_prevalence: prevalence,
         true_confusion: confusion,
     }
@@ -285,14 +288,6 @@ fn normalize(mut xs: Vec<f64>) -> Vec<f64> {
         *x /= total;
     }
     xs
-}
-
-fn log_sum_exp(xs: &[f64]) -> f64 {
-    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if max == f64::NEG_INFINITY {
-        return max;
-    }
-    max + xs.iter().map(|x| (x - max).exp()).sum::<f64>().ln()
 }
 
 fn softmax(log_probs: Vec<f64>) -> Vec<f64> {
@@ -488,20 +483,7 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
         };
         let num_annotators = data.num_annotators as usize;
         let num_items = data.num_items as usize;
-        let labels: Vec<(usize, usize, usize)> = data
-            .label
-            .iter()
-            .enumerate()
-            .filter_map(|(l, label)| {
-                label.map(|label| {
-                    (
-                        data.label_item[l] as usize,
-                        data.label_annotator[l] as usize,
-                        label,
-                    )
-                })
-            })
-            .collect();
+        let labels = observed_triples(data);
         let em_assignments = dawid_skene_em(hyper, num_annotators, num_items, &labels, 50);
         let labels_by_item = labels_by_item(num_items, &labels);
         let mut initial_counts = Counts::prior(hyper, num_annotators);
@@ -552,220 +534,273 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
     }
 }
 
-/// Log likelihood of the held-out items given prevalence and confusion, with
-/// each item's true label summed out.
-pub fn test_log_likelihood(
-    test_items: &[Vec<(usize, usize)>],
+/// Simple importance sampling proposal from pseudo-counts, with no EM.
+///
+/// Each item's true class is drawn independently from a categorical whose
+/// probabilities are proportional to the prevalence prior's pseudo-counts
+/// plus the item's votes: one count for every label of that class.
+/// Prevalence and every confusion row are then drawn from Dirichlets whose
+/// pseudo-counts are the prior plus the counts implied by the proposed true
+/// classes, which are their exact conditionals, as in
+/// [`DawidSkeneProposer`].
+pub struct PseudoCountProposer {
+    hyper: Hyperparameters,
+    num_annotators: usize,
+    labels_by_item: Vec<Vec<(usize, usize)>>,
+    /// Proposal distribution of each item's true class.
+    item_dists: Vec<Categorical>,
+}
+
+impl dawid_skene::Proposer<ThreadRng> for PseudoCountProposer {
+    fn new(data: &dawid_skene::ObservedData) -> Self {
+        let hyper = Hyperparameters {
+            num_classes: data.num_classes as usize,
+            expected_correctness: data.expected_correctness,
+            concentration: data.concentration,
+        };
+        let labels = observed_triples(data);
+        let labels_by_item = labels_by_item(data.num_items as usize, &labels);
+        let item_dists = labels_by_item
+            .iter()
+            .map(|item_labels| {
+                let mut counts = prevalence_prior(hyper.num_classes as u64);
+                for &(_, label) in item_labels {
+                    counts[label] += 1.0;
+                }
+                Categorical::new(normalize(counts)).unwrap()
+            })
+            .collect();
+        Self {
+            hyper,
+            num_annotators: data.num_annotators as usize,
+            labels_by_item,
+            item_dists,
+        }
+    }
+
+    fn propose(&mut self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
+        let mut log_prob = 0.0;
+        let true_label: Vec<usize> = self
+            .item_dists
+            .iter()
+            .map(|dist| {
+                let class = dist.sample(rng);
+                log_prob += <Categorical as Distribution<ThreadRng>>::log_prob(dist, &class);
+                class
+            })
+            .collect();
+        let (prevalence, confusion, parameter_log_prob) = sample_parameters(
+            rng,
+            self.hyper,
+            self.num_annotators,
+            &true_label,
+            &self.labels_by_item,
+        );
+        log_prob += parameter_log_prob;
+        let mut proposal = dawid_skene::Proposal::new(log_prob);
+        proposal.prevalence = Some(prevalence);
+        proposal.confusion = confusion
+            .into_iter()
+            .map(|rows| rows.into_iter().map(Some).collect())
+            .collect();
+        proposal.true_label = true_label.into_iter().map(Some).collect();
+        proposal
+    }
+}
+
+/// The observed labels as (item, annotator, label) triples.
+fn observed_triples(data: &dawid_skene::ObservedData) -> Vec<(usize, usize, usize)> {
+    data.label
+        .iter()
+        .enumerate()
+        .filter_map(|(l, label)| {
+            label.map(|label| {
+                (
+                    data.label_item[l] as usize,
+                    data.label_annotator[l] as usize,
+                    label,
+                )
+            })
+        })
+        .collect()
+}
+
+/// P(true_label[item] = class | prevalence, confusion, the item's labels) for
+/// every class.
+pub fn item_class_probs(
+    item_labels: &[(usize, usize)],
     prevalence: &[f64],
     confusion: &[Vec<Vec<f64>>],
-) -> f64 {
-    let log_prevalence: Vec<f64> = prevalence.iter().map(|p| p.ln()).collect();
-    test_items
-        .iter()
-        .map(|item_labels| {
-            let per_class: Vec<f64> = log_prevalence
-                .iter()
-                .enumerate()
-                .map(|(class, lp)| {
-                    lp + item_labels
+) -> Vec<f64> {
+    softmax(
+        prevalence
+            .iter()
+            .enumerate()
+            .map(|(class, p)| {
+                p.ln()
+                    + item_labels
                         .iter()
                         .map(|&(annotator, label)| confusion[annotator][class][label].ln())
                         .sum::<f64>()
-                })
-                .collect();
-            log_sum_exp(&per_class)
-        })
-        .sum()
+            })
+            .collect(),
+    )
 }
 
-/// One sampler run: each sample's log weight (0 for Gibbs) and the log
-/// likelihood of the held-out items under its parameters.
-pub struct Trace {
+/// One sampler run on one data set.
+pub struct Run {
+    /// Log importance weight of each sample.
     pub log_weights: Vec<f64>,
-    pub test_log_likelihoods: Vec<f64>,
+    /// `true_label_probs[sample][item]` is the probability of the item's true
+    /// class given that sample's prevalence and confusion.
+    pub true_label_probs: Vec<Vec<f64>>,
     pub seconds: f64,
-    /// True for a Markov chain, whose samples are correlated.
-    pub is_chain: bool,
 }
 
-impl Trace {
-    /// Predictive log likelihood of the held-out items using the first
-    /// `n` samples.
-    pub fn pll(&self, n: usize) -> f64 {
+impl Run {
+    /// Estimate of P(true_label[item] = its true class | labels) for every
+    /// item, from the first `n` samples.
+    pub fn probs_at(&self, n: usize) -> Vec<f64> {
         let n = n.min(self.log_weights.len());
-        let joint: Vec<f64> = self.log_weights[..n]
+        let log_weights = &self.log_weights[..n];
+        let max = log_weights
             .iter()
-            .zip(&self.test_log_likelihoods[..n])
-            .map(|(w, ll)| w + ll)
-            .collect();
-        log_sum_exp(&joint) - log_sum_exp(&self.log_weights[..n])
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        let num_items = self.true_label_probs.first().map_or(0, Vec::len);
+        (0..num_items)
+            .map(|item| {
+                weights
+                    .iter()
+                    .zip(&self.true_label_probs[..n])
+                    .map(|(w, probs)| w * probs[item])
+                    .sum::<f64>()
+                    / total
+            })
+            .collect()
     }
 
-    /// Effective sample size: from the importance weights for a weighted
-    /// sampler, and from the autocorrelation of the held-out log likelihood
-    /// for a Markov chain.
     pub fn ess(&self) -> f64 {
-        if self.is_chain {
-            autocorrelation_ess(&self.test_log_likelihoods)
-        } else {
-            ferric::effective_sample_size(&self.log_weights)
-        }
+        ferric::effective_sample_size(&self.log_weights)
     }
 }
 
-/// Effective sample size of a correlated series, n / (1 + 2 sum rho_t), with
-/// the sum truncated by Geyer's initial positive sequence: autocorrelations
-/// are summed in adjacent pairs until a pair's sum is negative.
-pub fn autocorrelation_ess(xs: &[f64]) -> f64 {
-    let n = xs.len();
-    let mean = xs.iter().sum::<f64>() / n as f64;
-    let variance = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64;
-    if variance == 0.0 {
-        return n as f64;
-    }
-    let rho = |lag: usize| {
-        xs[..n - lag]
-            .iter()
-            .zip(&xs[lag..])
-            .map(|(a, b)| (a - mean) * (b - mean))
-            .sum::<f64>()
-            / (n as f64 * variance)
-    };
-    let mut sum = 0.0;
-    let mut lag = 1;
-    while lag + 1 < n {
-        let pair = rho(lag) + rho(lag + 1);
-        if pair < 0.0 {
-            break;
-        }
-        sum += pair;
-        lag += 2;
-    }
-    n as f64 / (1.0 + 2.0 * sum)
-}
-
-fn trace_from(
-    test_items: &[Vec<(usize, usize)>],
-    samples: impl Iterator<Item = (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>, f64)>,
+fn run_from(
+    dataset: &Dataset,
+    samples: impl Iterator<Item = (Vec<f64>, Vec<Vec<Vec<f64>>>, f64)>,
     started: Instant,
-) -> Trace {
+) -> Run {
+    let by_item = labels_by_item(dataset.num_items, &dataset.triples());
     let mut log_weights = Vec::new();
-    let mut test_log_likelihoods = Vec::new();
-    for (prevalence, _, confusion, log_weight) in samples {
+    let mut true_label_probs = Vec::new();
+    for (prevalence, confusion, log_weight) in samples {
         log_weights.push(log_weight);
-        test_log_likelihoods.push(test_log_likelihood(test_items, &prevalence, &confusion));
+        true_label_probs.push(
+            by_item
+                .iter()
+                .zip(&dataset.true_label)
+                .map(|(item_labels, &truth)| {
+                    item_class_probs(item_labels, &prevalence, &confusion)[truth]
+                })
+                .collect(),
+        );
     }
-    Trace {
+    Run {
         log_weights,
-        test_log_likelihoods,
+        true_label_probs,
         seconds: started.elapsed().as_secs_f64(),
-        is_chain: false,
     }
 }
 
 /// Likelihood weighting: latent variables from the prior, weighted by the
-/// probability of the training labels.
-pub fn run_likelihood_weighting(dataset: &Dataset, num_samples: usize) -> Trace {
+/// probability of the labels.
+pub fn run_likelihood_weighting(dataset: &Dataset, num_samples: usize) -> Run {
     let started = Instant::now();
     let samples = dataset
         .model()
         .weighted_sample_iter()
         .take(num_samples)
-        .map(|ws| {
-            (
-                ws.sample.prevalence,
-                Vec::new(),
-                ws.sample.confusion,
-                ws.log_weight,
-            )
-        });
-    trace_from(&dataset.test_items, samples, started)
+        .map(|ws| (ws.sample.prevalence, ws.sample.confusion, ws.log_weight));
+    run_from(dataset, samples, started)
 }
 
-/// Importance sampling with [`DawidSkeneProposer`].
-pub fn run_importance_sampling(dataset: &Dataset, num_samples: usize) -> Trace {
+/// Importance sampling with proposer `P`.
+pub fn run_importance_sampling<P: dawid_skene::Proposer<ThreadRng>>(
+    dataset: &Dataset,
+    num_samples: usize,
+) -> Run {
     let started = Instant::now();
     let samples = dataset
         .model()
-        .importance_sampler::<DawidSkeneProposer>()
+        .importance_sampler::<P>()
         .take(num_samples)
-        .map(|ws| {
-            (
-                ws.sample.prevalence,
-                Vec::new(),
-                ws.sample.confusion,
-                ws.log_weight,
-            )
-        });
-    trace_from(&dataset.test_items, samples, started)
+        .map(|ws| (ws.sample.prevalence, ws.sample.confusion, ws.log_weight));
+    run_from(dataset, samples, started)
 }
 
-/// Collapsed Gibbs sampling over the true labels, started from the EM
-/// assignments.  Each sweep resamples every item's class from its exact
-/// conditional given the other items, with prevalence and confusion
-/// integrated out, and then draws prevalence and confusion given the true
-/// labels for the held-out likelihood.  Returns the sweeps after `burn_in`.
-pub fn run_collapsed_gibbs(
-    dataset: &Dataset,
-    burn_in: usize,
-    num_sweeps: usize,
-    seed: u64,
-) -> Trace {
-    let started = Instant::now();
-    let mut rng = StdRng::seed_from_u64(seed);
+/// Majority vote, made into probabilities by treating every annotator as
+/// equally reliable at the prior's expected correctness: with a uniform prior
+/// over classes, P(class) is proportional to expected_correctness for each
+/// label that matches the class, and to the rest spread evenly over the other
+/// classes for each label that doesn't.  The most probable class is the
+/// majority vote.
+pub fn majority_vote_probs(dataset: &Dataset) -> Vec<f64> {
     let hyper = dataset.hyper;
     let k = hyper.num_classes;
-    let triples = dataset.triples();
-    let by_item = labels_by_item(dataset.num_items, &triples);
+    let log_right = hyper.expected_correctness.ln();
+    let log_wrong = ((1.0 - hyper.expected_correctness) / (k - 1) as f64).ln();
+    labels_by_item(dataset.num_items, &dataset.triples())
+        .iter()
+        .zip(&dataset.true_label)
+        .map(|(item_labels, &truth)| {
+            let log_probs = (0..k)
+                .map(|class| {
+                    item_labels
+                        .iter()
+                        .map(|&(_, label)| if label == class { log_right } else { log_wrong })
+                        .sum()
+                })
+                .collect();
+            softmax(log_probs)[truth]
+        })
+        .collect()
+}
 
-    let mut z: Vec<usize> = dawid_skene_em(
-        hyper,
+/// The Dawid-Skene EM posterior probability of each item's true class.
+pub fn em_probs(dataset: &Dataset) -> Vec<f64> {
+    dawid_skene_em(
+        dataset.hyper,
         dataset.num_annotators,
         dataset.num_items,
-        &triples,
+        &dataset.triples(),
         50,
     )
     .iter()
-    .map(|probs| {
-        probs
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(class, _)| class)
-            .unwrap()
-    })
-    .collect();
-    let mut counts = Counts::prior(hyper, dataset.num_annotators);
-    for (class, item_labels) in z.iter().zip(&by_item) {
-        counts.add_item(&one_hot(k, *class), item_labels, 1.0);
-    }
+    .zip(&dataset.true_label)
+    .map(|(probs, &truth)| probs[truth])
+    .collect()
+}
 
-    let mut log_weights = Vec::with_capacity(num_sweeps);
-    let mut test_log_likelihoods = Vec::with_capacity(num_sweeps);
-    for sweep in 0..burn_in + num_sweeps {
-        for (item, item_labels) in by_item.iter().enumerate() {
-            counts.add_item(&one_hot(k, z[item]), item_labels, -1.0);
-            let probs = softmax(counts.item_log_probs(item_labels));
-            z[item] = Categorical::new(probs).unwrap().sample(&mut rng);
-            counts.add_item(&one_hot(k, z[item]), item_labels, 1.0);
-        }
-        if sweep >= burn_in {
-            let (prevalence, confusion, _) =
-                sample_parameters(&mut rng, hyper, dataset.num_annotators, &z, &by_item);
-            log_weights.push(0.0);
-            test_log_likelihoods.push(test_log_likelihood(
-                &dataset.test_items,
-                &prevalence,
-                &confusion,
-            ));
-        }
+/// Mean over items of the log probability given to the true class.
+pub fn mean_log_prob(probs: &[f64]) -> f64 {
+    probs.iter().map(|p| p.ln()).sum::<f64>() / probs.len() as f64
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+/// Mean and standard error of the mean.
+fn mean_and_se(xs: &[f64]) -> (f64, f64) {
+    let m = mean(xs);
+    let n = xs.len() as f64;
+    if xs.len() < 2 {
+        return (m, 0.0);
     }
-    Trace {
-        log_weights,
-        test_log_likelihoods,
-        seconds: started.elapsed().as_secs_f64(),
-        is_chain: true,
-    }
+    let variance = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+    (m, (variance / n).sqrt())
 }
 
 /// Posterior summaries for checking a sampler against the exact posterior.
@@ -844,11 +879,14 @@ pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> 
     summarize(dataset.hyper.num_classes, samples)
 }
 
-/// Posterior summaries and ESS from importance sampling.
-pub fn importance_sampling_posterior(dataset: &Dataset, num_samples: usize) -> (Posterior, f64) {
+/// Posterior summaries and ESS from importance sampling with proposer `P`.
+pub fn importance_sampling_posterior<P: dawid_skene::Proposer<ThreadRng>>(
+    dataset: &Dataset,
+    num_samples: usize,
+) -> (Posterior, f64) {
     let samples = dataset
         .model()
-        .importance_sampler::<DawidSkeneProposer>()
+        .importance_sampler::<P>()
         .take(num_samples)
         .map(|ws| (ws.sample.true_label, ws.sample.prevalence, ws.log_weight));
     summarize(dataset.hyper.num_classes, samples)
@@ -917,115 +955,394 @@ pub fn exact_posterior(dataset: &Dataset) -> Posterior {
     summarize(k, samples.into_iter()).0
 }
 
-/// Number of samples at which [`compare_pll`] reports the PLL.
-pub const CHECKPOINTS: [usize; 5] = [10, 100, 1_000, 10_000, 100_000];
+/// Sample counts at which the samplers are scored.
+pub const CHECKPOINTS: [usize; 7] = [10, 30, 100, 300, 1_000, 3_000, 10_000];
 
-/// PLL at each checkpoint, and ESS and seconds, for every trial of one
-/// sampler.
-pub struct SamplerReport {
+/// Scores of one method on every simulated data set.
+pub struct MethodScores {
     pub name: &'static str,
-    /// `pll[trial][checkpoint]`.
-    pub pll: Vec<Vec<f64>>,
+    /// `log_score[seed][checkpoint]`: mean log probability of the true
+    /// classes.  Baselines have one checkpoint.
+    pub log_score: Vec<Vec<f64>>,
+    /// `prob[seed][checkpoint]`: mean probability of the true classes.
+    pub prob: Vec<Vec<f64>>,
+    /// ESS and seconds per data set (samplers only).
     pub ess: Vec<f64>,
     pub seconds: Vec<f64>,
 }
 
-impl SamplerReport {
-    fn from_traces(name: &'static str, traces: Vec<Trace>, checkpoints: &[usize]) -> Self {
+impl MethodScores {
+    fn new(name: &'static str) -> Self {
         Self {
             name,
-            pll: traces
-                .iter()
-                .map(|t| checkpoints.iter().map(|&n| t.pll(n)).collect())
-                .collect(),
-            ess: traces.iter().map(Trace::ess).collect(),
-            seconds: traces.iter().map(|t| t.seconds).collect(),
+            log_score: Vec::new(),
+            prob: Vec::new(),
+            ess: Vec::new(),
+            seconds: Vec::new(),
         }
     }
 
-    /// Mean over trials of the PLL at checkpoint `index`.
-    pub fn mean_pll(&self, index: usize) -> f64 {
-        self.pll.iter().map(|p| p[index]).sum::<f64>() / self.pll.len() as f64
+    fn add_probs(&mut self, probs_per_checkpoint: Vec<Vec<f64>>) {
+        self.log_score.push(
+            probs_per_checkpoint
+                .iter()
+                .map(|p| mean_log_prob(p))
+                .collect(),
+        );
+        self.prob
+            .push(probs_per_checkpoint.iter().map(|p| mean(p)).collect());
+    }
+
+    fn add_run(&mut self, run: &Run, checkpoints: &[usize]) {
+        self.add_probs(checkpoints.iter().map(|&n| run.probs_at(n)).collect());
+        self.ess.push(run.ess());
+        self.seconds.push(run.seconds);
+    }
+
+    /// Mean and standard error over data sets of the log score at
+    /// checkpoint `index`.
+    pub fn log_score_at(&self, index: usize) -> (f64, f64) {
+        let values: Vec<f64> = self.log_score.iter().map(|s| s[index]).collect();
+        mean_and_se(&values)
+    }
+
+    pub fn prob_at(&self, index: usize) -> (f64, f64) {
+        let values: Vec<f64> = self.prob.iter().map(|s| s[index]).collect();
+        mean_and_se(&values)
     }
 }
 
-/// Runs `trials` trials each of likelihood weighting, importance sampling and
-/// collapsed Gibbs on one data set and reports the held-out PLL at each
-/// checkpoint up to `num_samples`, as PPL Bench does.
-pub fn compare_pll(
-    dataset: &Dataset,
-    trials: usize,
+/// Results of [`evaluate`].
+pub struct Evaluation {
+    pub checkpoints: Vec<usize>,
+    pub samplers: Vec<MethodScores>,
+    pub baselines: Vec<MethodScores>,
+    pub num_labels: usize,
+}
+
+/// Simulates `num_seeds` data sets from the prior, runs likelihood weighting
+/// and importance sampling with both proposers for `num_samples` samples on
+/// each, and scores them
+/// and the baselines by the probability they give each item's true class.
+pub fn evaluate(
+    num_seeds: u64,
     num_samples: usize,
-) -> (Vec<usize>, Vec<SamplerReport>) {
+    hyper: Hyperparameters,
+    num_annotators: usize,
+    num_items: usize,
+    labels_per_item: usize,
+) -> Evaluation {
     let checkpoints: Vec<usize> = CHECKPOINTS
         .iter()
         .copied()
         .filter(|&n| n < num_samples)
         .chain(std::iter::once(num_samples))
         .collect();
-    let lw = (0..trials)
-        .map(|_| run_likelihood_weighting(dataset, num_samples))
-        .collect();
-    let is = (0..trials)
-        .map(|_| run_importance_sampling(dataset, num_samples))
-        .collect();
-    let gibbs = (0..trials)
-        .map(|trial| run_collapsed_gibbs(dataset, 200, num_samples, 1000 + trial as u64))
-        .collect();
-    let reports = vec![
-        SamplerReport::from_traces("likelihood weighting", lw, &checkpoints),
-        SamplerReport::from_traces("importance sampling", is, &checkpoints),
-        SamplerReport::from_traces("collapsed Gibbs", gibbs, &checkpoints),
-    ];
-    (checkpoints, reports)
+    let mut lw = MethodScores::new("likelihood weighting");
+    let mut simple = MethodScores::new("IS, pseudo-count");
+    let mut is = MethodScores::new("IS, EM sweep");
+    let mut majority = MethodScores::new("majority vote");
+    let mut em = MethodScores::new("Dawid-Skene EM");
+    let mut num_labels = 0;
+    for seed in 0..num_seeds {
+        let dataset = simulate(seed, hyper, num_annotators, num_items, labels_per_item);
+        num_labels = dataset.label.len();
+        lw.add_run(
+            &run_likelihood_weighting(&dataset, num_samples),
+            &checkpoints,
+        );
+        simple.add_run(
+            &run_importance_sampling::<PseudoCountProposer>(&dataset, num_samples),
+            &checkpoints,
+        );
+        is.add_run(
+            &run_importance_sampling::<DawidSkeneProposer>(&dataset, num_samples),
+            &checkpoints,
+        );
+        majority.add_probs(vec![majority_vote_probs(&dataset)]);
+        em.add_probs(vec![em_probs(&dataset)]);
+    }
+    Evaluation {
+        checkpoints,
+        samplers: vec![lw, simple, is],
+        baselines: vec![majority, em],
+        num_labels,
+    }
 }
 
-/// Prints min / mean / max PLL over trials at every checkpoint, then ESS and
-/// time.
-pub fn print_pll_report(checkpoints: &[usize], reports: &[SamplerReport]) {
-    print!("  {:22}", "PLL (min / mean / max)");
-    for n in checkpoints {
-        print!(" {:>28}", format!("n = {n}"));
-    }
-    println!();
-    for report in reports {
-        print!("  {:22}", report.name);
-        for index in 0..checkpoints.len() {
-            let values: Vec<f64> = report.pll.iter().map(|p| p[index]).collect();
-            let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            print!(
-                " {:>28}",
-                format!("{min:.1} / {:.1} / {max:.1}", report.mean_pll(index))
-            );
+impl Evaluation {
+    /// Prints the scores, mean ± standard error over data sets.
+    pub fn print(&self) {
+        let num_seeds = self.samplers[0].log_score.len();
+        println!(
+            "Mean log probability of the true class, averaged over items, mean ± standard error over {num_seeds} data sets"
+        );
+        print!("  {:22}", "samples");
+        for n in &self.checkpoints {
+            print!(" {:>16}", n);
         }
         println!();
-    }
-    for report in reports {
-        let ess = report
-            .ess
-            .iter()
-            .map(|e| format!("{e:.1}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let seconds = report.seconds.iter().sum::<f64>() / report.seconds.len() as f64;
+        for sampler in &self.samplers {
+            print!("  {:22}", sampler.name);
+            for index in 0..self.checkpoints.len() {
+                let (m, se) = sampler.log_score_at(index);
+                print!(" {:>16}", format!("{m:.4} ± {se:.4}"));
+            }
+            println!();
+        }
+        for baseline in &self.baselines {
+            let (m, se) = baseline.log_score_at(0);
+            println!("  {:22} {:>16}", baseline.name, format!("{m:.4} ± {se:.4}"));
+        }
+        let last = self.checkpoints.len() - 1;
+        println!();
         println!(
-            "  {:22} ESS per trial [{ess}], {seconds:.1}s per trial",
-            report.name
+            "  {:22} {:>18} {:>12} {:>12} {:>10}",
+            "", "P(true class)", "mean ESS", "min ESS", "seconds"
         );
+        for sampler in &self.samplers {
+            let (m, se) = sampler.prob_at(last);
+            let min_ess = sampler.ess.iter().copied().fold(f64::INFINITY, f64::min);
+            println!(
+                "  {:22} {:>18} {:>12.1} {:>12.1} {:>10.2}",
+                sampler.name,
+                format!("{m:.4} ± {se:.4}"),
+                mean(&sampler.ess),
+                min_ess,
+                mean(&sampler.seconds)
+            );
+        }
+        for baseline in &self.baselines {
+            let (m, se) = baseline.prob_at(0);
+            println!("  {:22} {:>18}", baseline.name, format!("{m:.4} ± {se:.4}"));
+        }
+        println!();
+        let is = &self.samplers[2];
+        for other in self.samplers[..2].iter().chain(&self.baselines) {
+            let index = if other.log_score[0].len() == 1 {
+                0
+            } else {
+                last
+            };
+            let (m, se) = self.paired_difference(is, other, index);
+            println!(
+                "  IS, EM sweep minus {:22} log score {m:+.4} ± {se:.4} (paired over data sets)",
+                other.name
+            );
+        }
     }
+
+    /// Mean and standard error over data sets of `a`'s final log score minus
+    /// `b`'s log score at checkpoint `b_index`.
+    pub fn paired_difference(
+        &self,
+        a: &MethodScores,
+        b: &MethodScores,
+        b_index: usize,
+    ) -> (f64, f64) {
+        let last = self.checkpoints.len() - 1;
+        let differences: Vec<f64> = a
+            .log_score
+            .iter()
+            .zip(&b.log_score)
+            .map(|(x, y)| x[last] - y[b_index])
+            .collect();
+        mean_and_se(&differences)
+    }
+
+    /// Writes the scores as CSV: method, samples, mean and standard error of
+    /// the log score and of the probability.  Baselines have samples 0.
+    pub fn write_csv(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = String::from("method,samples,log_score,log_score_se,prob,prob_se\n");
+        for sampler in &self.samplers {
+            for (index, n) in self.checkpoints.iter().enumerate() {
+                let (l, lse) = sampler.log_score_at(index);
+                let (p, pse) = sampler.prob_at(index);
+                out += &format!("{},{n},{l},{lse},{p},{pse}\n", sampler.name);
+            }
+        }
+        for baseline in &self.baselines {
+            let (l, lse) = baseline.log_score_at(0);
+            let (p, pse) = baseline.prob_at(0);
+            out += &format!("{},0,{l},{lse},{p},{pse}\n", baseline.name);
+        }
+        std::fs::write(path, out)
+    }
+
+    /// Writes an SVG plot with two panels, mean log probability and mean
+    /// probability of the true class against the number of samples (log
+    /// scale), with the baselines as dashed lines.
+    pub fn write_svg(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let width = 1000.0;
+        let height = 420.0;
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" font-family=\"sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n"
+        );
+        let num_seeds = self.samplers[0].log_score.len();
+        svg += &format!(
+            "<text x=\"{}\" y=\"20\" text-anchor=\"middle\" font-size=\"14\">Dawid-Skene: probability of the true class, mean over {num_seeds} simulated data sets ({} labels each)</text>\n",
+            width / 2.0,
+            self.num_labels
+        );
+        svg += &self.panel(20.0, "mean log probability of true class", |m, i| {
+            m.log_score_at(i)
+        });
+        svg += &self.panel(
+            width / 2.0 + 10.0,
+            "mean probability of true class",
+            |m, i| m.prob_at(i),
+        );
+        let legend = [
+            ("IS, EM sweep", "#1f77b4", ""),
+            ("IS, pseudo-count", "#ff7f0e", ""),
+            ("likelihood weighting", "#d62728", ""),
+            ("Dawid-Skene EM", "#2ca02c", "6,4"),
+            ("majority vote", "#7f7f7f", "6,4"),
+        ];
+        for (index, (name, color, dash)) in legend.iter().enumerate() {
+            let x = 60.0 + 185.0 * index as f64;
+            svg += &format!(
+                "<line x1=\"{x}\" y1=\"405\" x2=\"{}\" y2=\"405\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"{dash}\"/><text x=\"{}\" y=\"409\">{name}</text>\n",
+                x + 25.0,
+                x + 30.0
+            );
+        }
+        svg += "</svg>\n";
+        std::fs::write(path, svg)
+    }
+
+    fn panel(
+        &self,
+        left: f64,
+        title: &str,
+        value: impl Fn(&MethodScores, usize) -> (f64, f64),
+    ) -> String {
+        let (plot_left, plot_top, plot_width, plot_height) = (left + 60.0, 50.0, 400.0, 290.0);
+        let mut values = Vec::new();
+        for sampler in &self.samplers {
+            for index in 0..self.checkpoints.len() {
+                let (m, se) = value(sampler, index);
+                values.push(m - se);
+                values.push(m + se);
+            }
+        }
+        for baseline in &self.baselines {
+            values.push(value(baseline, 0).0);
+        }
+        let mut low = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let pad = 0.05 * (high - low).max(1e-6);
+        low -= pad;
+        high += pad;
+        let log_first = (*self.checkpoints.first().unwrap() as f64).log10();
+        let log_last = (*self.checkpoints.last().unwrap() as f64).log10();
+        let x = |n: usize| {
+            plot_left
+                + plot_width * ((n as f64).log10() - log_first) / (log_last - log_first).max(1e-9)
+        };
+        let y = |v: f64| plot_top + plot_height * (high - v) / (high - low);
+
+        let mut svg = format!(
+            "<rect x=\"{plot_left}\" y=\"{plot_top}\" width=\"{plot_width}\" height=\"{plot_height}\" fill=\"none\" stroke=\"#444\"/>\n<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">{title}</text>\n<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">samples</text>\n",
+            plot_left + plot_width / 2.0,
+            plot_top - 8.0,
+            plot_left + plot_width / 2.0,
+            plot_top + plot_height + 32.0
+        );
+        for &n in &self.checkpoints {
+            svg += &format!(
+                "<line x1=\"{0}\" y1=\"{1}\" x2=\"{0}\" y2=\"{2}\" stroke=\"#444\"/><text x=\"{0}\" y=\"{3}\" text-anchor=\"middle\">{n}</text>\n",
+                x(n),
+                plot_top + plot_height,
+                plot_top + plot_height + 5.0,
+                plot_top + plot_height + 17.0
+            );
+        }
+        for tick in 0..=5 {
+            let v = low + (high - low) * tick as f64 / 5.0;
+            svg += &format!(
+                "<line x1=\"{tick_x}\" y1=\"{tick_y}\" x2=\"{plot_left}\" y2=\"{tick_y}\" stroke=\"#444\"/><text x=\"{text_x}\" y=\"{text_y}\" text-anchor=\"end\">{v:.3}</text>\n",
+                tick_x = plot_left - 5.0,
+                tick_y = y(v),
+                text_x = plot_left - 8.0,
+                text_y = y(v) + 4.0
+            );
+        }
+        for (baseline, color) in self.baselines.iter().zip(["#7f7f7f", "#2ca02c"]) {
+            let v = y(value(baseline, 0).0);
+            svg += &format!(
+                "<line x1=\"{plot_left}\" y1=\"{v}\" x2=\"{}\" y2=\"{v}\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"6,4\"/>\n",
+                plot_left + plot_width
+            );
+        }
+        for (sampler, color) in self.samplers.iter().zip(["#d62728", "#ff7f0e", "#1f77b4"]) {
+            let band: Vec<String> = (0..self.checkpoints.len())
+                .map(|i| {
+                    let (m, se) = value(sampler, i);
+                    format!("{:.1},{:.1}", x(self.checkpoints[i]), y(m + se))
+                })
+                .chain((0..self.checkpoints.len()).rev().map(|i| {
+                    let (m, se) = value(sampler, i);
+                    format!("{:.1},{:.1}", x(self.checkpoints[i]), y(m - se))
+                }))
+                .collect();
+            svg += &format!(
+                "<polygon points=\"{}\" fill=\"{color}\" fill-opacity=\"0.2\" stroke=\"none\"/>\n",
+                band.join(" ")
+            );
+            let line: Vec<String> = (0..self.checkpoints.len())
+                .map(|i| {
+                    format!(
+                        "{:.1},{:.1}",
+                        x(self.checkpoints[i]),
+                        y(value(sampler, i).0)
+                    )
+                })
+                .collect();
+            svg += &format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
+                line.join(" ")
+            );
+        }
+        svg
+    }
+}
+
+/// Runs the evaluation and writes its CSV and SVG files to `dir`.
+pub fn evaluate_and_write(
+    dir: &std::path::Path,
+    num_seeds: u64,
+    num_samples: usize,
+    num_annotators: usize,
+    num_items: usize,
+    labels_per_item: usize,
+) -> Evaluation {
+    let evaluation = evaluate(
+        num_seeds,
+        num_samples,
+        Hyperparameters::default(),
+        num_annotators,
+        num_items,
+        labels_per_item,
+    );
+    evaluation.print();
+    std::fs::create_dir_all(dir).unwrap();
+    evaluation.write_csv(&dir.join("dawid_skene.csv")).unwrap();
+    evaluation.write_svg(&dir.join("dawid_skene.svg")).unwrap();
+    println!("\nWrote {}", dir.join("dawid_skene.svg").display());
+    evaluation
 }
 
 fn main() {
     let hyper = Hyperparameters::default();
 
-    // Small enough to enumerate: check both weighted samplers against the
-    // exact posterior.
-    let small = simulate(7, hyper, 4, 10, 0, 3);
+    // Small enough to enumerate: check both samplers against the exact
+    // posterior.
+    let small = simulate(7, hyper, 4, 10, 3);
     let num_samples = 100_000;
     let exact = exact_posterior(&small);
     println!(
-        "Exact check: {} training items, {} labels, {num_samples} samples",
+        "Exact check: {} items, {} labels, {num_samples} samples",
         small.num_items,
         small.label.len()
     );
@@ -1035,8 +1352,12 @@ fn main() {
             likelihood_weighting_posterior(&small, num_samples),
         ),
         (
-            "importance sampling",
-            importance_sampling_posterior(&small, num_samples),
+            "IS, pseudo-count",
+            importance_sampling_posterior::<PseudoCountProposer>(&small, num_samples),
+        ),
+        (
+            "IS, EM sweep",
+            importance_sampling_posterior::<DawidSkeneProposer>(&small, num_samples),
         ),
     ] {
         println!(
@@ -1045,18 +1366,15 @@ fn main() {
         );
     }
 
-    // PPL Bench style: held-out predictive log likelihood.  PPL Bench's
-    // default is 2,000 items split in half; this smaller run keeps the
-    // example quick, and the evaluation suite runs the default size.
+    // A quick version of the evaluation suite's run (which uses 100 data
+    // sets): 10 simulated data sets of 100 items with 3 labels each.
     println!();
-    let dataset = simulate(11, hyper, 10, 200, 200, 3);
-    println!(
-        "Held-out PLL: {} annotators, {} training items ({} labels), {} test items",
-        dataset.num_annotators,
-        dataset.num_items,
-        dataset.label.len(),
-        dataset.test_items.len()
+    evaluate_and_write(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/eval"),
+        10,
+        10_000,
+        10,
+        100,
+        3,
     );
-    let (checkpoints, reports) = compare_pll(&dataset, 2, 10_000);
-    print_pll_report(&checkpoints, &reports);
 }
