@@ -4,7 +4,9 @@
 //!
 //! The model is a small urn: few enough marbles that the posterior over `n`
 //! can be computed exactly by enumeration, so every estimator can be checked
-//! against the true answer.
+//! against the true answer.  With no marbles there is nothing to draw, so the
+//! draws and their observed colours are undefined and `n = 0` has zero
+//! posterior mass.
 use ferric::distributions::{Bernoulli, Distribution, Poisson};
 use ferric::make_model;
 use rand::Rng;
@@ -20,11 +22,8 @@ make_model! {
 
     let n : u64 ~ Poisson::new(2.0) max max_marbles;
     let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
-    let draw[d of draws] : i64 ~
-        if n == 0 { DiscreteUniform::new(0, 0) } else { DiscreteUniform::new(0, n as i64 - 1) };
-    let observed_blue[d of draws] : bool ~ Bernoulli::new(
-        if n == 0 { 0.5 } else if true_blue[draw[d]] { 0.9 } else { 0.1 }
-    );
+    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let observed_blue[d of draws] : bool ~ Bernoulli::new(if true_blue[draw[d]] { 0.9 } else { 0.1 });
 
     observe observed_blue;
     query n;
@@ -51,31 +50,31 @@ fn bernoulli_log_prob(p: f64, value: bool) -> f64 {
 }
 
 /// Exact P(n | observed_blue) by enumerating n, every colouring of the n
-/// marbles, and (per draw, independently) which marble was drawn.
+/// marbles, and (per draw, independently) which marble was drawn.  With
+/// n = 0 the observed colours are undefined, so that world has probability 0.
 fn exact_posterior() -> Vec<f64> {
     let prior = Poisson::new(2.0).unwrap();
     let joint: Vec<f64> = (0..=MAX)
         .map(|n| {
+            if n == 0 {
+                return 0.0;
+            }
             let prior_n = <Poisson as Distribution<R>>::log_prob(&prior, &n).exp();
-            let likelihood = if n == 0 {
-                0.5f64.powi(OBS.len() as i32)
-            } else {
-                (0..(1u32 << n))
-                    .map(|mask| {
-                        let mut l = 0.5f64.powi(n as i32);
-                        for &obs in OBS.iter() {
-                            let per_draw: f64 = (0..n)
-                                .map(|k| {
-                                    let p_blue = if (mask >> k) & 1 == 1 { 0.9 } else { 0.1 };
-                                    if obs { p_blue } else { 1.0 - p_blue }
-                                })
-                                .sum();
-                            l *= per_draw / n as f64;
-                        }
-                        l
-                    })
-                    .sum()
-            };
+            let likelihood: f64 = (0..(1u32 << n))
+                .map(|mask| {
+                    let mut l = 0.5f64.powi(n as i32);
+                    for &obs in OBS.iter() {
+                        let per_draw: f64 = (0..n)
+                            .map(|k| {
+                                let p_blue = if (mask >> k) & 1 == 1 { 0.9 } else { 0.1 };
+                                if obs { p_blue } else { 1.0 - p_blue }
+                            })
+                            .sum();
+                        l *= per_draw / n as f64;
+                    }
+                    l
+                })
+                .sum();
             // The `max` truncation renormalises the prior; it cancels here.
             prior_n * likelihood
         })
@@ -123,6 +122,10 @@ fn assert_matches_exact(label: &str, est: &Estimate) {
     println!(
         "{label}: E[n] = {:.4} +/- {:.4} (exact {exact_mean:.4}), ESS = {:.0}",
         est.mean, est.std_err, est.ess
+    );
+    assert_eq!(
+        est.probs[0], 0.0,
+        "{label}: a world with no marbles must get zero weight"
     );
     assert!(
         (est.mean - exact_mean).abs() < 5.0 * est.std_err,
@@ -172,14 +175,14 @@ impl urn_is::Proposer<R> for FillToMax {
     }
 }
 
-/// Documents today's behaviour: the weight loop skips proposed cells past the
-/// count, but `apply_proposal` writes every `Some` cell into a cache sized by
-/// the prior-drawn `n`, so any draw with `n < max_marbles` indexes out of
-/// bounds.  The suspected silent bias never gets a chance to appear.
+/// A proposal may not give values to cells that do not exist.  Whenever the
+/// prior draws `n < max_marbles`, the proposed cells past `n` make Ferric
+/// panic with a message naming the cell, so the suspected silent bias from
+/// ignoring them cannot appear.
 ///
 /// P(n = max) is about 0.1 here, so 50 samples all surviving is ~1e-50.
 #[test]
-#[should_panic(expected = "index out of bounds")]
+#[should_panic(expected = "a value, but that cell does not exist in this world")]
 fn proposing_cells_past_a_prior_drawn_count_panics() {
     for _ in model().importance_sampler::<FillToMax>().take(50) {}
 }
@@ -209,11 +212,12 @@ impl urn_is::Proposer<R> for ProposeCountAndCells {
     }
 }
 
-/// Regression test: `apply_proposal` used to pin variables in `HashMap`
-/// order inside the proc macro, which changed from one compile to the next.
-/// When `true_blue` was pinned before `n`, its cache was sized by a prior draw
-/// of `n` and a larger proposed count indexed out of bounds.  Pins now follow
-/// declaration order, so the count is always pinned first.
+/// Regression test: proposed values used to be written into the world in
+/// `HashMap` order, which changed from one compile to the next.  When
+/// `true_blue` was written before `n`, its cache was sized by a prior draw of
+/// `n` and a larger proposed count indexed out of bounds.  Evaluation now
+/// reads proposed values whenever it needs them, so the order cannot matter.
+/// Proposals with `n = 0` leave the draws undefined and get zero weight.
 #[test]
 fn proposing_count_and_cells_matches_exact_posterior() {
     let est = estimate(
