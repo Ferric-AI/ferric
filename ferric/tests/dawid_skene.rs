@@ -63,7 +63,7 @@ fn proposers_skip_unobserved_labels() {
         )
         .chain(
             model
-                .importance_sampler::<example::AnnotatorCountProposer>()
+                .importance_sampler::<example::CountProposer>()
                 .take(200),
         )
         .collect();
