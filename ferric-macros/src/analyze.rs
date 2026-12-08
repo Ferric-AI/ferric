@@ -1,5 +1,5 @@
 // Copyright 2022 The Ferric AI Project Developers
-use proc_macro2::TokenStream;
+use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use syn::{Error, Expr, Ident, Type};
 
@@ -31,6 +31,13 @@ pub struct VariableIR {
     pub is_stochastic: bool,
     pub is_queried: bool,
     pub is_observed: bool,
+    /// `true` if the variable can be undefined in some world: its dependency
+    /// ends in `None` on some branch, or it reads a variable that can be
+    /// undefined.  For an indexed variable this is about its cells.
+    pub is_nullable: bool,
+    /// `true` if the whole array can be undefined in some world, because one
+    /// of its index bounds can be.  Always `false` for a scalar.
+    pub bound_nullable: bool,
     pub order: usize,
 }
 
@@ -74,6 +81,7 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                 format!("duplicate declaration of variable `{}`", var_name),
             ));
         }
+        reject_return(&stmt.dependency)?;
         let variable = VariableIR {
             var_ident: stmt.var_ident,
             indices: stmt
@@ -84,13 +92,15 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                     upper_ident: idx.upper_ident,
                 })
                 .collect(),
-            dependency: stmt.dependency,
+            dependency: rewrite_tail_none(stmt.dependency),
             max_expr: stmt.max_expr,
             max_const_ident: stmt.max_const_ident,
             type_ident: stmt.type_ident,
             is_stochastic: stmt.is_stochastic,
             is_queried: false,
             is_observed: false,
+            is_nullable: false,
+            bound_nullable: false,
             order: stmt.order,
         };
         variables.insert(var_name, variable);
@@ -141,6 +151,8 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
     }
 
     validate_indices_and_mark_max_bounds(&mut variables, &consts)?;
+    validate_no_option_types(&variables)?;
+    mark_nullable_variables(&mut variables);
 
     Ok(ModelIR {
         model_ident: ast.model_ident,
@@ -148,6 +160,220 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
         consts,
         variables,
     })
+}
+
+/// A Ferric variable never has the value `None`: `None` in a dependency means
+/// the variable is undefined, and `None` in an observation or proposal means
+/// its value is unknown.  An `Option` type would make that ambiguous.
+fn validate_no_option_types(variables: &HashMap<String, VariableIR>) -> Result<(), Error> {
+    for variable in variables.values() {
+        if let Type::Path(path) = &variable.type_ident
+            && path
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident == "Option")
+                .unwrap_or(false)
+        {
+            return Err(Error::new(
+                variable.var_ident.span(),
+                format!(
+                    "variable `{}` cannot have an `Option` type: a Ferric variable never has the value `None`. To make it undefined in some worlds, end its dependency (or one of its branches) with `None`",
+                    variable.var_ident
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A dependency is an expression, not a function body, so it has nothing to
+/// return from.  `return` inside a closure is left alone.
+fn reject_return(tokens: &TokenStream) -> Result<(), Error> {
+    struct FindReturn(Option<proc_macro2::Span>);
+    impl<'ast> syn::visit::Visit<'ast> for FindReturn {
+        fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+            if self.0.is_none() {
+                self.0 = Some(node.return_token.span);
+            }
+        }
+        fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {}
+        fn visit_item(&mut self, _node: &'ast syn::Item) {}
+    }
+    if let Ok(expr) = syn::parse2::<Expr>(tokens.clone()) {
+        let mut finder = FindReturn(None);
+        syn::visit::Visit::visit_expr(&mut finder, &expr);
+        if let Some(span) = finder.0 {
+            return Err(Error::new(
+                span,
+                "a dependency is an expression, not a function, so it cannot `return`. To make a variable undefined in some worlds, end the dependency (or one of its branches) with `None`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite each bare `None` that a dependency ends with into `return None`.
+///
+/// A Ferric variable never has the value `None`, so a `None` where the
+/// dependency produces its value can only mean "undefined".  Plain Rust would
+/// reject `if c { None } else { Dist::new(..) }` because the branches differ
+/// in type; `return None` has the never type and fits any branch.  The tail
+/// positions are the whole expression and, recursively, the last expression
+/// of a block, an if/else branch or a match arm.  A `None` anywhere else (an
+/// argument, inside a closure) is ordinary Rust and is left alone.
+fn rewrite_tail_none(tokens: TokenStream) -> TokenStream {
+    match syn::parse2::<Expr>(tokens.clone()) {
+        Ok(mut expr) => {
+            if rewrite_tail_none_in(&mut expr) {
+                quote::ToTokens::into_token_stream(expr)
+            } else {
+                tokens
+            }
+        }
+        Err(_) => tokens,
+    }
+}
+
+fn rewrite_tail_none_in(expr: &mut Expr) -> bool {
+    match expr {
+        Expr::Path(path)
+            if path.qself.is_none()
+                && path.attrs.is_empty()
+                && path.path.leading_colon.is_none()
+                && path.path.segments.len() == 1
+                && path.path.segments[0].ident == "None"
+                && path.path.segments[0].arguments.is_empty() =>
+        {
+            let span = path.path.segments[0].ident.span();
+            *expr = Expr::Verbatim(quote::quote_spanned!(span=> return None));
+            true
+        }
+        Expr::Paren(inner) => rewrite_tail_none_in(&mut inner.expr),
+        Expr::Group(inner) => rewrite_tail_none_in(&mut inner.expr),
+        Expr::Block(block) => rewrite_tail_none_in_block(&mut block.block),
+        Expr::Unsafe(block) => rewrite_tail_none_in_block(&mut block.block),
+        Expr::If(if_expr) => {
+            let then_changed = rewrite_tail_none_in_block(&mut if_expr.then_branch);
+            let else_changed = match &mut if_expr.else_branch {
+                Some((_, else_expr)) => rewrite_tail_none_in(else_expr),
+                None => false,
+            };
+            then_changed || else_changed
+        }
+        Expr::Match(match_expr) => {
+            let mut changed = false;
+            for arm in match_expr.arms.iter_mut() {
+                changed |= rewrite_tail_none_in(&mut arm.body);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_tail_none_in_block(block: &mut syn::Block) -> bool {
+    match block.stmts.last_mut() {
+        Some(syn::Stmt::Expr(expr)) => rewrite_tail_none_in(expr),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `tokens` contain `return None` at any depth.  Users cannot
+/// write `return`, so this finds the `None`s that `rewrite_tail_none` turned
+/// into early exits of the generated dependency method.
+fn says_return_none(tokens: &TokenStream) -> bool {
+    let mut prev_is_return = false;
+    for tt in tokens.clone() {
+        match &tt {
+            TokenTree::Ident(ident) if prev_is_return && ident == "None" => return true,
+            TokenTree::Group(group) if says_return_none(&group.stream()) => return true,
+            _ => {}
+        }
+        prev_is_return = matches!(&tt, TokenTree::Ident(ident) if ident == "return");
+    }
+    false
+}
+
+/// Names of model variables that `tokens` read, at any depth.  This uses the
+/// same rule as code generation, which rewrites every identifier that names a
+/// variable, except the statement's own index names.
+pub fn referenced_variables(
+    tokens: &TokenStream,
+    variables: &HashMap<String, VariableIR>,
+    scoped: &[Ident],
+    out: &mut HashSet<String>,
+) {
+    for tt in tokens.clone() {
+        match &tt {
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                if variables.contains_key(&name) && !scoped.iter().any(|s| s == ident) {
+                    out.insert(name);
+                }
+            }
+            TokenTree::Group(group) => {
+                referenced_variables(&group.stream(), variables, scoped, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Mark every variable that can be undefined.  A variable's cells can be
+/// undefined when its dependency ends in `None` or, as in BLOG, reads a
+/// variable that can be undefined.  A whole array is undefined when one of
+/// its index bounds is.
+fn mark_nullable_variables(variables: &mut HashMap<String, VariableIR>) {
+    let mut reads = HashMap::<String, HashSet<String>>::new();
+    let mut bounds = HashMap::<String, Vec<String>>::new();
+    let mut nullable = HashSet::<String>::new();
+    let mut bound_nullable = HashSet::<String>::new();
+    for (name, variable) in variables.iter() {
+        let scoped: Vec<Ident> = variable
+            .indices
+            .iter()
+            .map(|idx| idx.index_ident.clone())
+            .collect();
+        let mut refs = HashSet::new();
+        referenced_variables(&variable.dependency, variables, &scoped, &mut refs);
+        reads.insert(name.clone(), refs);
+        bounds.insert(
+            name.clone(),
+            variable
+                .indices
+                .iter()
+                .map(|idx| idx.upper_ident.to_string())
+                .collect(),
+        );
+        if says_return_none(&variable.dependency) {
+            nullable.insert(name.clone());
+        }
+    }
+    loop {
+        let undefinable = |name: &String| nullable.contains(name) || bound_nullable.contains(name);
+        let newly_nullable: Vec<String> = reads
+            .iter()
+            .filter(|(name, refs)| !nullable.contains(*name) && refs.iter().any(undefinable))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let newly_bound_nullable: Vec<String> = bounds
+            .iter()
+            .filter(|(name, upper)| {
+                !bound_nullable.contains(*name) && upper.iter().any(undefinable)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if newly_nullable.is_empty() && newly_bound_nullable.is_empty() {
+            break;
+        }
+        nullable.extend(newly_nullable);
+        bound_nullable.extend(newly_bound_nullable);
+    }
+    for (name, variable) in variables.iter_mut() {
+        variable.is_nullable = nullable.contains(name);
+        variable.bound_nullable = bound_nullable.contains(name);
+    }
 }
 
 fn validate_indices_and_mark_max_bounds(
@@ -203,15 +429,6 @@ fn validate_indices_and_mark_max_bounds(
                                 ),
                             ));
                         }
-                    }
-                    if variable.is_observed && !bound_var.is_observed {
-                        return Err(Error::new(
-                            index.upper_ident.span(),
-                            format!(
-                                "observed indexed variable `{}` requires index bound `{}` to be observed or constant",
-                                variable.var_ident, upper_name
-                            ),
-                        ));
                     }
                 }
             }
@@ -427,7 +644,8 @@ fn test_analyze_errors() {
         .is_err()
     );
 
-    // observed indexed variables need observed or constant bounds
+    // an observed array's index bound may be latent: observed cells past the
+    // bound reject the world, and unknown ones may be missing
     assert!(
         analyze(
             parse2::<ModelAst>(quote!(
@@ -438,7 +656,7 @@ fn test_analyze_errors() {
             ))
             .unwrap()
         )
-        .is_err()
+        .is_ok()
     );
 
     // at most two stochastic index bounds are currently supported
@@ -640,4 +858,97 @@ fn test_analyze_deterministic_var() {
 
     let exp_dep: TokenStream = parse_quote!(2u8 * x as u8);
     assert_eq!(two_x_var.dependency.to_string(), exp_dep.to_string());
+}
+
+#[test]
+fn test_analyze_undefined_variables() {
+    use quote::quote;
+    use syn::parse2;
+
+    let ir = analyze(
+        parse2::<ModelAst>(quote!(
+            name urn;
+            use ferric::distributions::Bernoulli;
+            use ferric::distributions::DiscreteUniform;
+            use ferric::distributions::Poisson;
+            let n : u64 ~ Poisson::new(2.0) max 4;
+            let draw : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+            let colour : bool ~ Bernoulli::new(if draw > 0 { 0.9 } else { 0.1 });
+            let nested : i64 = match n { 0 => None, 1 => { None }, _ => if n > 2 { None } else { (2) } };
+            let plain : u64 = n + 1;
+            let arg_none : u64 = Some(n).or(None).unwrap();
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let nullable = |name: &str| ir.variables[name].is_nullable;
+    assert!(!nullable("n"));
+    assert!(nullable("draw"));
+    // Reading an undefined variable makes the reader undefined too.
+    assert!(nullable("colour"));
+    assert!(nullable("nested"));
+    assert!(!nullable("plain"));
+    // A `None` that is not where the dependency ends is ordinary Rust.
+    assert!(!nullable("arg_none"));
+    let nested = ir.variables["nested"].dependency.to_string();
+    assert_eq!(nested.matches("return None").count(), 3, "{nested}");
+
+    // A dependency is not a function, so it cannot `return`.
+    let err = analyze(
+        parse2::<ModelAst>(quote!(
+            name bad;
+            const n : u64;
+            let early : u64 = { if n > 3 { return None; } 1 };
+        ))
+        .unwrap(),
+    )
+    .err()
+    .expect("`return` in a dependency must be rejected");
+    assert!(err.to_string().contains("cannot `return`"));
+    // ...but a closure inside a dependency may.
+    assert!(
+        analyze(
+            parse2::<ModelAst>(quote!(
+                name ok;
+                const n : u64;
+                let fine : u64 = (|| { if n > 3 { return 1; } 2 })();
+            ))
+            .unwrap(),
+        )
+        .is_ok()
+    );
+
+    // A Ferric variable can never have an `Option` type.
+    let err = analyze(
+        parse2::<ModelAst>(quote!(
+            name bad;
+            let x : Option<u64> = Some(1);
+        ))
+        .unwrap(),
+    )
+    .err()
+    .expect("Option-typed variable must be rejected");
+    assert!(err.to_string().contains("cannot have an `Option` type"));
+
+    // An array is undefined when its index bound is; its cells can still be
+    // defined whenever the array is.
+    let ir = analyze(
+        parse2::<ModelAst>(quote!(
+            name bounds;
+            use ferric::distributions::Bernoulli;
+            const flag : bool;
+            let count : u64 = if flag { None } else { 3 };
+            let cells[i of count] : bool ~ Bernoulli::new(0.5);
+            let flipped[i of count] : bool = !cells[i];
+            let total : u64 = cells.iter().filter(|&&c| c).count() as u64;
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let cells = &ir.variables["cells"];
+    assert!(cells.bound_nullable && !cells.is_nullable);
+    let flipped = &ir.variables["flipped"];
+    assert!(flipped.bound_nullable && flipped.is_nullable);
+    let total = &ir.variables["total"];
+    assert!(!total.bound_nullable && total.is_nullable);
 }

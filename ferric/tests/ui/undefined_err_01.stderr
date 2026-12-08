@@ -1,0 +1,5 @@
+error: variable `note` cannot have an `Option` type: a Ferric variable never has the value `None`. To make it undefined in some worlds, end its dependency (or one of its branches) with `None`
+  --> tests/ui/undefined_err_01.rs:10:9
+   |
+10 |     let note : Option<u64> = if rain { Some(1) } else { None };
+   |         ^^^^
