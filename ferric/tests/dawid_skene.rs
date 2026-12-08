@@ -61,6 +61,11 @@ fn proposers_skip_unobserved_labels() {
                 .importance_sampler::<example::PseudoCountProposer>()
                 .take(200),
         )
+        .chain(
+            model
+                .importance_sampler::<example::AnnotatorCountProposer>()
+                .take(200),
+        )
         .collect();
     assert!(samples.iter().all(|s| s.log_weight.is_finite()));
     assert!(samples.iter().all(|s| s.sample.true_label.len() == 4));

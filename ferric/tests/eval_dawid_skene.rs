@@ -1,7 +1,8 @@
 // Copyright 2022 The Ferric AI Project Developers
 // Evaluation suite: Dawid-Skene on 100 data sets simulated from the prior
 // (10 annotators, 100 items, 3 labels per item).  Likelihood weighting and
-// importance sampling with the pseudo-count and EM sweep proposers are scored, as samples accumulate, by the probability
+// importance sampling with the vote count, annotator count and EM sweep
+// proposers are scored, as samples accumulate, by the probability
 // they give each item's true class, against majority vote and Dawid-Skene EM.
 // Writes target/eval/dawid_skene.csv and target/eval/dawid_skene.svg.  Too
 // slow for CI, so the test is ignored by `cargo test` and run with:
@@ -25,8 +26,8 @@ fn dawid_skene_true_class_probability_over_simulated_data_sets() {
         3,
     );
     let last = evaluation.checkpoints.len() - 1;
-    let [lw, simple, is] = &evaluation.samplers[..] else {
-        panic!("expected three samplers")
+    let [lw, simple, annotator, is] = &evaluation.samplers[..] else {
+        panic!("expected four samplers")
     };
     let [majority, em] = &evaluation.baselines[..] else {
         panic!("expected two baselines")
@@ -34,7 +35,13 @@ fn dawid_skene_true_class_probability_over_simulated_data_sets() {
 
     // Importance sampling with the EM sweep scores better than every other
     // method, paired over data sets.
-    for (other, index) in [(lw, last), (simple, last), (majority, 0), (em, 0)] {
+    for (other, index) in [
+        (lw, last),
+        (simple, last),
+        (annotator, last),
+        (majority, 0),
+        (em, 0),
+    ] {
         let (difference, se) = evaluation.paired_difference(is, other, index);
         assert!(
             difference > 0.0,

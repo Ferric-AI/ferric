@@ -308,9 +308,11 @@ form with Dirichlet priors. Each crowd label is an (item, annotator, class)
 triple, and each annotator has a confusion matrix over the labels they give.
 Its priors and default hyperparameters follow the crowdsourced annotation
 model of PPL Bench (Kulkarni et al. 2020, arXiv:2010.08886). The example runs
-likelihood weighting and importance sampling with two proposers: a simple one
-that draws each item's true class from the prevalence prior plus the item's
-votes, and one that runs Dawid-Skene EM once and then sweeps over the items.
+likelihood weighting and importance sampling with three proposers. The two
+simple ones draw each item's true class independently from counts: the
+prevalence prior plus the item's votes, or those votes weighed by each
+annotator's confusion counted in one pass against them. The third runs
+Dawid-Skene EM once and then sweeps over the items.
 It checks each against the exact posterior on a small simulated data set. The evaluation suite (`cargo eval`)
 then simulates 100 data sets from the prior and scores each method by the log
 probability it gives each item's true class, a proper scoring rule, as samples
