@@ -113,7 +113,8 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
         if variable.is_queried {
             let query_ident = &variable.var_ident;
-            query_fields.push(quote! { pub #query_ident: #value_type, });
+            let query_type = eval_value_type(variable);
+            query_fields.push(quote! { pub #query_ident: #query_type, });
             query_sample_fields.push(quote! { #query_ident: self.#eval_var(), });
         }
 
@@ -151,25 +152,16 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             obs_new_params.push(quote! { #obs_ident: #obs_type, });
             obs_new_inits.push(quote! { #obs_field: #obs_ident, });
             obs_model_args.push(quote! { self.#obs_ident.clone(), });
-            if variable.indices.is_empty() {
-                rejection_checks.push(quote! {
-                    {
-                        let sampled = self.#eval_var();
-                        if self.#obs_field != sampled {
-                            continue;
-                        }
+            let matched =
+                observation_matches(variable, quote! { self.#obs_field }, quote! { sampled });
+            rejection_checks.push(quote! {
+                {
+                    let sampled = self.#eval_var();
+                    if !(#matched) {
+                        continue;
                     }
-                });
-            } else {
-                rejection_checks.push(quote! {
-                    {
-                        let sampled = self.#eval_var();
-                        if !ferric::MaskedEq::masked_eq(&self.#obs_field, &sampled) {
-                            continue;
-                        }
-                    }
-                });
-            }
+                }
+            });
 
             if variable.is_stochastic && variable.indices.is_empty() {
                 let eval_dist_var = format_ident!("evaldist_{}", &variable.var_ident);
@@ -193,13 +185,22 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 } else {
                     quote! {}
                 };
-                weighted_log_terms.push(quote! {
-                    {
-                        let dist = self.#eval_dist_var();
+                let dist = bind_dist(
+                    variable,
+                    quote! { self.#eval_dist_var() },
+                    quote! {
+                        log_weight += f64::NEG_INFINITY;
+                        break '__ferric_term;
+                    },
+                );
+                weighted_log_terms.push(scalar_term_block(
+                    variable,
+                    quote! {
+                        #dist
                         #bound_log_cum
                         log_weight += #log_prob_expr;
-                    }
-                });
+                    },
+                ));
                 trace_observed_log_terms.push(trace_scalar_observed_log_term(
                     variable,
                     &ir.variables,
@@ -230,25 +231,14 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 reset_for_weighted_stmts.push(quote! {
                     self.#var_ident = FeOption::Unknown;
                 });
-                if variable.indices.is_empty() {
-                    importance_det_observation_checks.push(quote! {
-                        {
-                            let sampled = self.#eval_var();
-                            if self.#obs_field != sampled {
-                                log_weight = f64::NEG_INFINITY;
-                            }
+                importance_det_observation_checks.push(quote! {
+                    {
+                        let sampled = self.#eval_var();
+                        if !(#matched) {
+                            log_weight = f64::NEG_INFINITY;
                         }
-                    });
-                } else {
-                    importance_det_observation_checks.push(quote! {
-                        {
-                            let sampled = self.#eval_var();
-                            if !ferric::MaskedEq::masked_eq(&self.#obs_field, &sampled) {
-                                log_weight = f64::NEG_INFINITY;
-                            }
-                        }
-                    });
-                }
+                    }
+                });
                 trace_det_observation_checks.push(trace_det_observation_check(variable));
             }
         } else {
@@ -328,8 +318,11 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             /// A user-supplied proposal for latent stochastic variables.
             ///
             /// `log_prob` is the proposal log-density/log-probability for all
-            /// values supplied in this proposal.  Fields left as `None` (or
-            /// omitted from indexed vectors) are drawn from the model prior.
+            /// values supplied in this proposal.  A field left as `None` (or
+            /// omitted from an indexed vector) means the value is unknown, so
+            /// it is drawn from the model prior.  A Ferric variable never has
+            /// the value `None`.  Leave a variable as `None` wherever it is
+            /// undefined, and propose no cells past an index bound.
             pub struct Proposal {
                 pub log_prob: f64,
                 #(#proposal_fields)*
@@ -816,7 +809,7 @@ fn proposal_pin_stmt(
             {
                 let cache = match &mut self.#var_ident {
                     FeOption::Known(cache) => cache,
-                    FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
+                    FeOption::Undefined | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
                     FeOption::Unknown => unreachable!("indexed cache was initialized above"),
                 };
                 #loops
@@ -833,8 +826,29 @@ fn proposal_pin_loop(
 ) -> TokenStream {
     if level == variable.indices.len() {
         let access = indexed_access(quote! { cache }, variable);
+        let label = cell_label(variable);
+        let mut checks = Vec::<TokenStream>::new();
+        let mut container = quote! { cache };
+        for (lvl, index) in variable.indices.iter().enumerate() {
+            let idx = index_ident(variable, lvl);
+            let index_name = idx.to_string();
+            let bound_name = index.upper_ident.to_string();
+            checks.push(quote! {
+                if (#idx as usize) >= #container.len() {
+                    panic!(
+                        "Ferric proposal gives `{}` a value, but that cell does not exist in this world: index `{}` must be below `{}` = {}. Leave cells past the bound out of the proposal.",
+                        #label,
+                        #index_name,
+                        #bound_name,
+                        #container.len()
+                    );
+                }
+            });
+            container = quote! { #container[#idx as usize] };
+        }
         return quote! {
             if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
+                #(#checks)*
                 #access = FeOption::Known(__ferric_proposed_value.clone());
             }
         };
@@ -889,7 +903,7 @@ fn indexed_observed_pin_stmt(
             }
             let cache = match &mut self.#var_ident {
                 FeOption::Known(cache) => cache,
-                FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
+                FeOption::Undefined | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
                 FeOption::Unknown => unreachable!("indexed cache was initialized above"),
             };
             #loops
@@ -948,9 +962,24 @@ fn trace_scalar_observed_log_term(
         consts,
         Some(quote! { bound_log_cum }),
     );
-    quote! {
-        {
-            let dist = self.#eval_dist_var();
+    let dist = bind_dist(
+        variable,
+        quote! { self.#eval_dist_var() },
+        quote! {
+            log_weight += f64::NEG_INFINITY;
+            observed_log_prob += f64::NEG_INFINITY;
+            println!(
+                "  likelihood {} observed {:?}: undefined in this world, log_prob = -inf",
+                #label,
+                &self.#obs_field
+            );
+            break '__ferric_term;
+        },
+    );
+    scalar_term_block(
+        variable,
+        quote! {
+            #dist
             #bound_log_cum
             let __ferric_term = #log_prob_expr;
             log_weight += __ferric_term;
@@ -961,8 +990,8 @@ fn trace_scalar_observed_log_term(
                 &self.#obs_field,
                 __ferric_term
             );
-        }
-    }
+        },
+    )
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1025,9 +1054,25 @@ fn trace_array_observed_log_loop(
             consts,
             bound_log_cum,
         );
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist(#(#idx_args),*) },
+            quote! {
+                log_weight += f64::NEG_INFINITY;
+                observed_log_prob += f64::NEG_INFINITY;
+                let __ferric_indices = vec![#(#idx_args.to_string()),*].join(", ");
+                println!(
+                    "  likelihood {}[{}] observed {:?}: undefined in this world, log_prob = -inf",
+                    #label,
+                    __ferric_indices,
+                    __ferric_observed_value
+                );
+                continue;
+            },
+        );
         return quote! {
             if let Some(__ferric_observed_value) = (#obs_ref).as_ref() {
-                let dist = self.#eval_dist(#(#idx_args),*);
+                #dist
                 let __ferric_term = #log_prob_expr;
                 log_weight += __ferric_term;
                 observed_log_prob += __ferric_term;
@@ -1072,40 +1117,77 @@ fn trace_det_observation_check(variable: &VariableIR) -> TokenStream {
     let eval_var = format_ident!("eval_{}", variable.var_ident);
     let obs_field = format_ident!("obs_{}", variable.var_ident);
     let label = variable.var_ident.to_string();
-    if variable.indices.is_empty() {
-        quote! {
-            {
-                let sampled = self.#eval_var();
-                let matched = self.#obs_field == sampled;
-                println!(
-                    "  deterministic {} observed {:?}, evaluated {:?}: matched = {}",
-                    #label,
-                    &self.#obs_field,
-                    &sampled,
-                    matched
-                );
-                if !matched {
-                    log_weight = f64::NEG_INFINITY;
-                }
+    let matched = observation_matches(variable, quote! { self.#obs_field }, quote! { sampled });
+    quote! {
+        {
+            let sampled = self.#eval_var();
+            let matched = #matched;
+            println!(
+                "  deterministic {} observed {:?}, evaluated {:?}: matched = {}",
+                #label,
+                &self.#obs_field,
+                &sampled,
+                matched
+            );
+            if !matched {
+                log_weight = f64::NEG_INFINITY;
             }
         }
+    }
+}
+
+// A `bool` expression: does the evaluated value match the observation?  An
+// indexed observation's `None` cells are unknown and match anything.  An
+// undefined value matches no observation, since undefined values can never be
+// observed.
+fn observation_matches(
+    variable: &VariableIR,
+    observed: TokenStream,
+    sampled: TokenStream,
+) -> TokenStream {
+    match (variable.indices.is_empty(), variable.is_nullable) {
+        (true, false) => quote! { #observed == #sampled },
+        (true, true) => quote! { #sampled.as_ref() == Some(&#observed) },
+        (false, false) => quote! { ferric::MaskedEq::masked_eq(&#observed, &#sampled) },
+        (false, true) => {
+            quote! { ferric::MaskedEqNullable::masked_eq_nullable(&#observed, &#sampled) }
+        }
+    }
+}
+
+// A proposer may only give values to variables that exist in the world it
+// builds.  Index names are in scope where this panic is generated.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn proposal_undefined_panic(variable: &VariableIR) -> TokenStream {
+    let label = cell_label(variable);
+    quote! {
+        panic!(
+            "Ferric proposal gives `{}` a value, but it is undefined in this world (its dependency gave None). Leave it as None in the proposal wherever it can be undefined.",
+            #label
+        )
+    }
+}
+
+// An expression for the `String` naming a variable's cell, such as
+// `true_blue[2]`.  Index names must be in scope.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn cell_label(variable: &VariableIR) -> TokenStream {
+    let name = variable.var_ident.to_string();
+    let idx = index_idents(variable);
+    if idx.is_empty() {
+        quote! { #name.to_string() }
     } else {
-        quote! {
-            {
-                let sampled = self.#eval_var();
-                let matched = ferric::MaskedEq::masked_eq(&self.#obs_field, &sampled);
-                println!(
-                    "  deterministic {} observed {:?}, evaluated {:?}: matched = {}",
-                    #label,
-                    &self.#obs_field,
-                    &sampled,
-                    matched
-                );
-                if !matched {
-                    log_weight = f64::NEG_INFINITY;
-                }
-            }
-        }
+        quote! { format!("{}[{}]", #name, vec![#(#idx.to_string()),*].join(", ")) }
+    }
+}
+
+// Wrap one scalar likelihood term in a block.  For a variable that can be
+// undefined the block is labelled so the term can stop early.
+fn scalar_term_block(variable: &VariableIR, body: TokenStream) -> TokenStream {
+    if variable.is_nullable {
+        quote! { '__ferric_term: { #body } }
+    } else {
+        quote! { { #body } }
     }
 }
 
@@ -1118,6 +1200,11 @@ fn proposal_prior_log_term(
     let proposal_ident = &variable.var_ident;
     if variable.indices.is_empty() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist() },
+            proposal_undefined_panic(variable),
+        );
         let bound_log_cum = if variable.max_expr.is_some() {
             let eval_bound = bound_log_cum_eval_ident(variable);
             quote! { let bound_log_cum = self.#eval_bound(); }
@@ -1136,7 +1223,7 @@ fn proposal_prior_log_term(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = proposal.#proposal_ident.as_ref() {
-                let dist = self.#eval_dist();
+                #dist
                 #bound_log_cum
                 log_weight += #log_prob_expr;
             }
@@ -1182,6 +1269,11 @@ fn proposal_prior_log_loop(
     if level == variable.indices.len() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
         let idx_args = index_idents(variable);
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist(#(#idx_args),*) },
+            proposal_undefined_panic(variable),
+        );
         let bound_log_cum = bound_log_cum_ref
             .map(|log_cum| indexed_access(log_cum, variable))
             .or_else(|| Some(quote! { 0.0 }));
@@ -1196,7 +1288,7 @@ fn proposal_prior_log_loop(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
-                let dist = self.#eval_dist(#(#idx_args),*);
+                #dist
                 log_weight += #log_prob_expr;
             }
         };
@@ -1235,6 +1327,11 @@ fn trace_proposal_prior_log_term(
     let proposal_ident = &variable.var_ident;
     if variable.indices.is_empty() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist() },
+            proposal_undefined_panic(variable),
+        );
         let label = variable.var_ident.to_string();
         let bound_log_cum = if variable.max_expr.is_some() {
             let eval_bound = bound_log_cum_eval_ident(variable);
@@ -1254,7 +1351,7 @@ fn trace_proposal_prior_log_term(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = proposal.#proposal_ident.as_ref() {
-                let dist = self.#eval_dist();
+                #dist
                 #bound_log_cum
                 let __ferric_term = #log_prob_expr;
                 log_weight += __ferric_term;
@@ -1308,6 +1405,11 @@ fn trace_proposal_prior_log_loop(
     if level == variable.indices.len() {
         let eval_dist = format_ident!("evaldist_{}", variable.var_ident);
         let idx_args = index_idents(variable);
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist(#(#idx_args),*) },
+            proposal_undefined_panic(variable),
+        );
         let label = variable.var_ident.to_string();
         let bound_log_cum = bound_log_cum_ref
             .map(|log_cum| indexed_access(log_cum, variable))
@@ -1323,7 +1425,7 @@ fn trace_proposal_prior_log_loop(
         );
         return quote! {
             if let Some(__ferric_proposed_value) = (#proposal_ref).as_ref() {
-                let dist = self.#eval_dist(#(#idx_args),*);
+                #dist
                 let __ferric_term = #log_prob_expr;
                 log_weight += __ferric_term;
                 model_prior_log_prob += __ferric_term;
@@ -1411,10 +1513,15 @@ fn bound_log_cum_method_for(
     let max_expr = replace(quote! { #max_expr }, variables, consts, &scoped_indices);
 
     if variable.indices.is_empty() {
+        let scalar_dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist_ident() },
+            quote! { return 0.0 },
+        );
         quote! {
             pub fn #eval_ident(&mut self) -> #value_ty {
                 if self.#field_ident.is_unknown() {
-                    let dist = self.#eval_dist_ident();
+                    #scalar_dist
                     let max_value = #max_expr;
                     let log_cum_prob = dist.log_cum_prob(&max_value);
                     self.#field_ident = FeOption::Known(log_cum_prob);
@@ -1424,8 +1531,14 @@ fn bound_log_cum_method_for(
         }
     } else {
         let idx_args = index_idents(variable);
+        // An undefined cell is never scored, so any finite placeholder works.
+        let cell_dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist_ident(#(#idx_args),*) },
+            quote! { return 0.0 },
+        );
         let body = quote! {
-            let dist = self.#eval_dist_ident(#(#idx_args),*);
+            #cell_dist
             let max_value = #max_expr;
             dist.log_cum_prob(&max_value)
         };
@@ -1442,6 +1555,22 @@ fn bound_log_cum_method_for(
     }
 }
 
+// `let dist = <call>;`, where `call` is an `evaldist_*` call.  For a variable
+// that can be undefined the call returns an `Option`, and `on_undefined`
+// (which must diverge) runs when it is `None`.
+fn bind_dist(variable: &VariableIR, call: TokenStream, on_undefined: TokenStream) -> TokenStream {
+    if variable.is_nullable {
+        quote! {
+            let dist = match #call {
+                Some(dist) => dist,
+                None => { #on_undefined }
+            };
+        }
+    } else {
+        quote! { let dist = #call; }
+    }
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn eval_methods_for(
     variable: &VariableIR,
@@ -1450,128 +1579,223 @@ fn eval_methods_for(
 ) -> TokenStream {
     let eval_ident = format_ident!("eval_{}", variable.var_ident);
     let var_ident = format_ident!("var_{}", variable.var_ident);
-    let value_ty = value_type(&variable.type_ident, variable.indices.len());
+    let value_ty = eval_value_type(variable);
+    let cell_ty = eval_cell_type(variable);
     let base_ty = &variable.type_ident;
     let dep = &variable.dependency;
     let scoped_indices = index_idents(variable);
     let dep_expr = replace(quote! { #dep }, variables, consts, &scoped_indices);
+    let index_params: Vec<_> = scoped_indices
+        .iter()
+        .map(|ident| quote! { #ident: u64 })
+        .collect();
 
-    if variable.is_stochastic {
-        let eval_dist_ident = format_ident!("evaldist_{}", variable.var_ident);
-        let index_params: Vec<_> = (0..variable.indices.len())
-            .map(|level| {
-                let ident = index_ident(variable, level);
-                quote! { #ident: u64 }
-            })
-            .collect();
-        let index_param_idents = index_idents(variable);
-        let dist_method = quote! {
-            pub fn #eval_dist_ident(&mut self, #(#index_params),*) -> Box<dyn ferric::distributions::Distribution<R, Domain=#base_ty>> {
-                #(let _ = #index_param_idents;)*
-                let dist = #dep_expr;
-                Box::new(dist.unwrap())
-            }
-        };
-
-        if variable.indices.is_empty() {
-            let sample_expr = if let Some(max_expr) = &variable.max_expr {
-                let max_expr = replace(quote! { #max_expr }, variables, consts, &[]);
-                quote! {
-                    let max_value = #max_expr;
-                    loop {
-                        let sampled = dist.sample(&mut self.rng);
-                        if sampled <= max_value {
-                            break sampled;
-                        }
-                    }
-                }
-            } else {
-                quote! {
-                    dist.sample(&mut self.rng)
-                }
-            };
+    // A helper method holds the dependency so that, for a variable that can
+    // be undefined, an early `return None` (from a `None` the dependency ends
+    // with, which analysis rewrote, or from reading
+    // another undefined variable with `?`) leaves the helper rather than the
+    // caller that is updating the cache.
+    let helper_method = if variable.is_stochastic {
+        let eval_dist_ident = eval_dist_ident(variable);
+        if variable.is_nullable {
             quote! {
-                pub fn #eval_ident(&mut self) -> #value_ty {
-                    if self.#var_ident.is_null() {
-                        panic!(
-                            "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                            stringify!(#eval_ident),
-                            self.__ferric_active_evaluations()
-                        );
-                    }
-                    if self.#var_ident.is_unknown() {
-                        self.#var_ident = FeOption::Null;
-                        let dist = self.#eval_dist_ident();
-                        let sampled = { #sample_expr };
-                        self.#var_ident = FeOption::Known(sampled);
-                    }
-                    self.#var_ident.unwrap_clone()
+                pub fn #eval_dist_ident(&mut self, #(#index_params),*) -> Option<Box<dyn ferric::distributions::Distribution<R, Domain=#base_ty>>> {
+                    #(let _ = #scoped_indices;)*
+                    let dist = #dep_expr;
+                    Some(Box::new(dist.unwrap()))
                 }
-
-                #dist_method
             }
         } else {
-            let eval_at = eval_at_method_for_indexed_stochastic(variable, variables, consts);
-            let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
-            let body = {
-                let eval_at_ident = eval_at_ident(variable);
-                let idx_args = index_idents(variable);
-                quote! { self.#eval_at_ident(#(#idx_args),*) }
-            };
-            let sample_array = nested_array_expr(0, variable, variables, consts, body);
             quote! {
-                pub fn #eval_ident(&mut self) -> #value_ty {
-                    if self.#var_ident.is_unknown() {
-                        let cache = #cache_initializer;
-                        self.#var_ident = FeOption::Known(cache);
-                    }
-                    #sample_array
+                pub fn #eval_dist_ident(&mut self, #(#index_params),*) -> Box<dyn ferric::distributions::Distribution<R, Domain=#base_ty>> {
+                    #(let _ = #scoped_indices;)*
+                    let dist = #dep_expr;
+                    Box::new(dist.unwrap())
                 }
-
-                #dist_method
-
-                #eval_at
             }
         }
-    } else if variable.indices.is_empty() {
+    } else if variable.is_nullable {
+        let compute_ident = format_ident!("compute_{}", variable.var_ident);
         quote! {
-            pub fn #eval_ident(&mut self) -> #value_ty {
-                if self.#var_ident.is_null() {
-                    panic!(
-                        "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                        stringify!(#eval_ident),
-                        self.__ferric_active_evaluations()
-                    );
-                }
-                if self.#var_ident.is_unknown() {
-                    self.#var_ident = FeOption::Null;
-                    let val = #dep_expr;
-                    self.#var_ident = FeOption::Known(val);
-                }
-                self.#var_ident.unwrap_clone()
+            fn #compute_ident(&mut self, #(#index_params),*) -> Option<#base_ty> {
+                #(let _ = #scoped_indices;)*
+                Some(#dep_expr)
             }
         }
     } else {
-        let eval_at = eval_at_method_for_indexed_deterministic(variable, variables, consts);
-        let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
-        let eval_at_ident = eval_at_ident(variable);
-        let idx_args = index_idents(variable);
-        let body = quote! { self.#eval_at_ident(#(#idx_args),*) };
-        let sample_array = nested_array_expr(0, variable, variables, consts, body);
-        quote! {
-            pub fn #eval_ident(&mut self) -> #value_ty {
-                if self.#var_ident.is_unknown() {
-                    let cache = #cache_initializer;
-                    self.#var_ident = FeOption::Known(cache);
+        quote! {}
+    };
+
+    // The expression that computes a fresh value: `Option<T>` when the
+    // variable can be undefined, otherwise `T`.
+    let compute_expr = if variable.is_stochastic {
+        let eval_dist_ident = eval_dist_ident(variable);
+        let sample_expr = if let Some(max_expr) = &variable.max_expr {
+            let max_expr = replace(quote! { #max_expr }, variables, consts, &scoped_indices);
+            quote! {
+                let max_value = #max_expr;
+                loop {
+                    let sampled = dist.sample(&mut self.rng);
+                    if sampled <= max_value {
+                        break sampled;
+                    }
                 }
-                #sample_array
+            }
+        } else {
+            quote! { dist.sample(&mut self.rng) }
+        };
+        if variable.is_nullable {
+            quote! {
+                match self.#eval_dist_ident(#(#scoped_indices),*) {
+                    Some(dist) => Some({ #sample_expr }),
+                    None => None,
+                }
+            }
+        } else {
+            quote! {
+                {
+                    let dist = self.#eval_dist_ident(#(#scoped_indices),*);
+                    #sample_expr
+                }
+            }
+        }
+    } else if variable.is_nullable {
+        let compute_ident = format_ident!("compute_{}", variable.var_ident);
+        quote! { self.#compute_ident(#(#scoped_indices),*) }
+    } else {
+        quote! { #dep_expr }
+    };
+
+    let active_label = active_label_for(variable);
+    let (known_ret, undefined_arm, store) = if variable.is_nullable {
+        (
+            quote! { Some(value.clone()) },
+            quote! { FeOption::Undefined => return None, },
+            quote! {
+                match &computed {
+                    Some(value) => FeOption::Known(value.clone()),
+                    None => FeOption::Undefined,
+                }
+            },
+        )
+    } else {
+        (
+            quote! { value.clone() },
+            quote! { FeOption::Undefined => unreachable!("only variables that can be undefined are cached as undefined"), },
+            quote! { FeOption::Known(computed.clone()) },
+        )
+    };
+    let loop_panic = quote! {
+        panic!(
+            "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
+            #active_label,
+            self.__ferric_active_evaluations()
+        )
+    };
+
+    if variable.indices.is_empty() {
+        return quote! {
+            pub fn #eval_ident(&mut self) -> #value_ty {
+                match &self.#var_ident {
+                    FeOption::Known(value) => return #known_ret,
+                    #undefined_arm
+                    FeOption::Evaluating => #loop_panic,
+                    FeOption::Unknown => {}
+                }
+                self.#var_ident = FeOption::Evaluating;
+                let computed = #compute_expr;
+                self.#var_ident = #store;
+                computed
             }
 
-            #eval_at
+            #helper_method
+        };
+    }
+
+    let eval_at_ident = eval_at_ident(variable);
+    let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
+    let access = indexed_access(quote! { cache }, variable);
+    let sample_array = nested_array_expr(
+        0,
+        variable,
+        variables,
+        consts,
+        quote! { self.#eval_at_ident(#(#scoped_indices),*) },
+    );
+    quote! {
+        pub fn #eval_ident(&mut self) -> #value_ty {
+            if self.#var_ident.is_unknown() {
+                let cache = #cache_initializer;
+                self.#var_ident = FeOption::Known(cache);
+            }
+            #sample_array
         }
+
+        pub fn #eval_at_ident(&mut self, #(#index_params),*) -> #cell_ty {
+            if self.#var_ident.is_unknown() {
+                let cache = #cache_initializer;
+                self.#var_ident = FeOption::Known(cache);
+            }
+            {
+                let cache = match &self.#var_ident {
+                    FeOption::Known(cache) => cache,
+                    _ => unreachable!("indexed cache was initialized above"),
+                };
+                match &#access {
+                    FeOption::Known(value) => return #known_ret,
+                    #undefined_arm
+                    FeOption::Evaluating => #loop_panic,
+                    FeOption::Unknown => {}
+                }
+            }
+            {
+                let cache = match &mut self.#var_ident {
+                    FeOption::Known(cache) => cache,
+                    _ => unreachable!("indexed cache was initialized above"),
+                };
+                #access = FeOption::Evaluating;
+            }
+
+            let computed = #compute_expr;
+
+            {
+                let cache = match &mut self.#var_ident {
+                    FeOption::Known(cache) => cache,
+                    _ => unreachable!("indexed cache was initialized above"),
+                };
+                #access = #store;
+            }
+            computed
+        }
+
+        #helper_method
     }
 }
 
+fn eval_dist_ident(variable: &VariableIR) -> Ident {
+    format_ident!("evaldist_{}", variable.var_ident)
+}
+
+/// The type of one cell's value as generated code returns it: `T`, or
+/// `Option<T>` when the variable can be undefined.
+fn eval_cell_type(variable: &VariableIR) -> TokenStream {
+    let base = &variable.type_ident;
+    if variable.is_nullable {
+        quote! { Option<#base> }
+    } else {
+        quote! { #base }
+    }
+}
+
+/// The type `eval_x` returns and queries expose: the cell type nested in one
+/// `Vec` per index.
+fn eval_value_type(variable: &VariableIR) -> TokenStream {
+    let mut ty = eval_cell_type(variable);
+    for _ in 0..variable.indices.len() {
+        ty = quote! { Vec<#ty> };
+    }
+    ty
+}
 fn nested_array_expr(
     level: usize,
     variable: &VariableIR,
@@ -1620,162 +1844,6 @@ fn nested_cache_expr(
         (0..(#bound as usize))
             .map(|_| #inner)
             .collect::<Vec<_>>()
-    }
-}
-
-fn eval_at_method_for_indexed_stochastic(
-    variable: &VariableIR,
-    variables: &HashMap<String, VariableIR>,
-    consts: &HashMap<String, ConstantIR>,
-) -> TokenStream {
-    let eval_at_ident = eval_at_ident(variable);
-    let var_ident = format_ident!("var_{}", variable.var_ident);
-    let eval_dist_ident = format_ident!("evaldist_{}", variable.var_ident);
-    let base_ty = &variable.type_ident;
-    let index_params: Vec<_> = index_idents(variable)
-        .into_iter()
-        .map(|ident| quote! { #ident: u64 })
-        .collect();
-    let idx_args = index_idents(variable);
-    let access = indexed_access(quote! { cache }, variable);
-    let active_label = active_label_for(variable);
-    let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
-    let sample_from_dist = if let Some(max_expr) = &variable.max_expr {
-        let max_expr = replace(quote! { #max_expr }, variables, consts, &idx_args);
-        quote! {
-            let max_value = #max_expr;
-            loop {
-                let sampled = dist.sample(&mut self.rng);
-                if sampled <= max_value {
-                    break sampled;
-                }
-            }
-        }
-    } else {
-        quote! { dist.sample(&mut self.rng) }
-    };
-    quote! {
-        pub fn #eval_at_ident(&mut self, #(#index_params),*) -> #base_ty {
-            if self.#var_ident.is_unknown() {
-                let cache = #cache_initializer;
-                self.#var_ident = FeOption::Known(cache);
-            }
-            {
-                let cache = match &self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => {
-                        panic!(
-                            "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                            #active_label,
-                            self.__ferric_active_evaluations()
-                        );
-                    }
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                if #access.is_null() {
-                    panic!(
-                        "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                        #active_label,
-                        self.__ferric_active_evaluations()
-                    );
-                }
-                if #access.is_known() {
-                    return #access.unwrap_clone();
-                }
-            }
-            {
-                let cache = match &mut self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                #access = FeOption::Null;
-            }
-
-            let dist = self.#eval_dist_ident(#(#idx_args),*);
-            let sampled = { #sample_from_dist };
-
-            {
-                let cache = match &mut self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                #access = FeOption::Known(sampled.clone());
-            }
-            sampled
-        }
-    }
-}
-
-fn eval_at_method_for_indexed_deterministic(
-    variable: &VariableIR,
-    variables: &HashMap<String, VariableIR>,
-    consts: &HashMap<String, ConstantIR>,
-) -> TokenStream {
-    let eval_at_ident = eval_at_ident(variable);
-    let var_ident = format_ident!("var_{}", variable.var_ident);
-    let base_ty = &variable.type_ident;
-    let dep = &variable.dependency;
-    let scoped_indices = index_idents(variable);
-    let dep_expr = replace(quote! { #dep }, variables, consts, &scoped_indices);
-    let index_params: Vec<_> = scoped_indices
-        .iter()
-        .map(|ident| quote! { #ident: u64 })
-        .collect();
-    let access = indexed_access(quote! { cache }, variable);
-    let active_label = active_label_for(variable);
-    let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
-    quote! {
-        pub fn #eval_at_ident(&mut self, #(#index_params),*) -> #base_ty {
-            if self.#var_ident.is_unknown() {
-                let cache = #cache_initializer;
-                self.#var_ident = FeOption::Known(cache);
-            }
-            {
-                let cache = match &self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => {
-                        panic!(
-                            "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                            #active_label,
-                            self.__ferric_active_evaluations()
-                        );
-                    }
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                if #access.is_null() {
-                    panic!(
-                        "Ferric dependency loop while evaluating `{}`. Active evaluations: {:?}",
-                        #active_label,
-                        self.__ferric_active_evaluations()
-                    );
-                }
-                if #access.is_known() {
-                    return #access.unwrap_clone();
-                }
-            }
-            {
-                let cache = match &mut self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                #access = FeOption::Null;
-            }
-
-            let val = #dep_expr;
-
-            {
-                let cache = match &mut self.#var_ident {
-                    FeOption::Known(cache) => cache,
-                    FeOption::Null => unreachable!("indexed variables use per-cell breadcrumbs"),
-                    FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-                };
-                #access = FeOption::Known(val.clone());
-            }
-            val
-        }
     }
 }
 
@@ -1833,9 +1901,17 @@ fn array_weighted_log_loop(
             consts,
             bound_log_cum,
         );
+        let dist = bind_dist(
+            variable,
+            quote! { self.#eval_dist(#(#idx_args),*) },
+            quote! {
+                log_weight += f64::NEG_INFINITY;
+                continue;
+            },
+        );
         return quote! {
             if let Some(__ferric_observed_value) = (#obs_ref).as_ref() {
-                let dist = self.#eval_dist(#(#idx_args),*);
+                #dist
                 log_weight += #log_prob_expr;
             }
         };
@@ -1901,7 +1977,7 @@ fn active_eval_method_for(variables: &HashMap<String, VariableIR>) -> TokenStrea
         let label = variable.var_ident.to_string();
         if variable.indices.is_empty() {
             checks.push(quote! {
-                if self.#var_ident.is_null() {
+                if self.#var_ident.is_evaluating() {
                     active.push(#label.to_string());
                 }
             });
@@ -1933,7 +2009,7 @@ fn active_eval_collect_expr(
     if level == variable.indices.len() {
         let index_values = indices.iter();
         return quote! {
-            if #cursor.is_null() {
+            if #cursor.is_evaluating() {
                 active.push(format!("{}{:?}", __ferric_active_label, vec![#(#index_values),*]));
             }
         };
@@ -1998,6 +2074,21 @@ fn weighted_log_prob_expr_with_scoped(
     }
 }
 
+// Reading a variable that can be undefined makes the reader undefined too:
+// `?` returns `None` from the reader's dependency method.
+//
+// A whole-array read of an indexed variable is undefined if any of its cells
+// is: `AllDefined` turns `Vec<Option<T>>` into `Option<Vec<T>>`.
+fn propagate_undefined(read: TokenStream, variable: &VariableIR, whole_array: bool) -> TokenStream {
+    if !variable.is_nullable {
+        read
+    } else if whole_array {
+        quote! { ferric::AllDefined::all_defined(#read)? }
+    } else {
+        quote! { #read? }
+    }
+}
+
 // replace all occurrences of `var_name` in the dependency expression with `self.eval_var_name()`
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn replace(
@@ -2026,13 +2117,19 @@ fn replace(
                         let var_ident = Ident::new(&format!("eval_at_{}", i_name), i.span());
                         let (arg_lets, args) =
                             indexed_call_args(group.stream(), variables, consts, scoped_idents);
-                        quote! {{
+                        let read = quote! {{
                             #(#arg_lets)*
                             self.#var_ident(#(#args),*)
-                        }}
+                        }};
+                        propagate_undefined(read, &variables[i_name], false)
                     } else {
                         let var_ident = Ident::new(&format!("eval_{}", i_name), i.span());
-                        quote! { self.#var_ident() }
+                        let variable = &variables[i_name];
+                        propagate_undefined(
+                            quote! { self.#var_ident() },
+                            variable,
+                            !variable.indices.is_empty(),
+                        )
                     }
                 } else if let Some(konst) = consts.get(i_name) {
                     let const_ident = const_field_ident(konst);
@@ -2109,6 +2206,7 @@ fn output_is_module_item() {
                     is_stochastic: true,
                     is_queried: true,
                     is_observed: false,
+                    is_nullable: false,
                     order: 0,
                 },
             ),
@@ -2128,6 +2226,7 @@ fn output_is_module_item() {
                     is_stochastic: true,
                     is_queried: false,
                     is_observed: true,
+                    is_nullable: false,
                     order: 1,
                 },
             ),
@@ -2159,6 +2258,7 @@ fn output_with_deterministic_var_is_module_item() {
                     is_stochastic: true,
                     is_queried: true,
                     is_observed: false,
+                    is_nullable: false,
                     order: 0,
                 },
             ),
@@ -2174,6 +2274,7 @@ fn output_with_deterministic_var_is_module_item() {
                     is_stochastic: false,
                     is_queried: false,
                     is_observed: true,
+                    is_nullable: false,
                     order: 1,
                 },
             ),
@@ -2220,6 +2321,7 @@ fn output_with_indexed_deterministic_var_is_module_item() {
                 is_stochastic: false,
                 is_queried: true,
                 is_observed: false,
+                is_nullable: false,
                 order: 1,
             },
         )]),
@@ -2264,6 +2366,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                     is_stochastic: true,
                     is_queried: true,
                     is_observed: true,
+                    is_nullable: false,
                     order: 1,
                 },
             ),
@@ -2282,6 +2385,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                     is_stochastic: true,
                     is_queried: true,
                     is_observed: true,
+                    is_nullable: false,
                     order: 2,
                 },
             ),
@@ -2326,6 +2430,7 @@ fn helper_functions_cover_higher_indices_and_unknown_bounds() {
         is_stochastic: false,
         is_queried: false,
         is_observed: false,
+        is_nullable: false,
         order: 0,
     };
     assert_eq!(active_label_for(&scalar), "scalar");

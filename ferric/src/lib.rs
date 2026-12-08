@@ -258,9 +258,11 @@ pub use ferric_macros::make_model;
 pub mod core;
 pub mod distributions;
 
-// re-export FeOption and its variants
+// re-export FeOption and its variants for generated code
+#[doc(hidden)]
 pub use self::core::FeOption;
-pub use FeOption::{Known, Null, Unknown};
+#[doc(hidden)]
+pub use FeOption::{Known, Undefined, Unknown};
 
 /// Mask-aware equality for generated observation checks.
 ///
@@ -290,6 +292,66 @@ where
                 .iter()
                 .zip(value.iter())
                 .all(|(observed, sampled)| observed.masked_eq(sampled))
+    }
+}
+
+/// Mask-aware equality for observations of variables that can be undefined.
+///
+/// Generated code uses this when an indexed variable's dependency can say
+/// `return None`.  The observation's `None` cells mean unknown and match
+/// anything.  An evaluated `None` means the cell is undefined in this world,
+/// and an undefined value matches no observed value: a Ferric variable never
+/// has the value `None`, so an undefined variable can never be observed.
+#[doc(hidden)]
+pub trait MaskedEqNullable<T> {
+    fn masked_eq_nullable(&self, value: &T) -> bool;
+}
+
+impl<T: PartialEq> MaskedEqNullable<Option<T>> for Option<T> {
+    fn masked_eq_nullable(&self, value: &Option<T>) -> bool {
+        match (self, value) {
+            (None, _) => true,
+            (Some(observed), Some(sampled)) => observed == sampled,
+            (Some(_), None) => false,
+        }
+    }
+}
+
+impl<O, T> MaskedEqNullable<Vec<T>> for Vec<O>
+where
+    O: MaskedEqNullable<T>,
+{
+    fn masked_eq_nullable(&self, value: &Vec<T>) -> bool {
+        self.len() <= value.len()
+            && self
+                .iter()
+                .zip(value.iter())
+                .all(|(observed, sampled)| observed.masked_eq_nullable(sampled))
+    }
+}
+
+/// Whole-array reads of an indexed variable that can be undefined.
+///
+/// Generated code uses this when a dependency reads a whole array, such as
+/// `draw.iter()`, whose cells can be undefined.  The array is defined only if
+/// every cell is; otherwise the reader is undefined too.
+#[doc(hidden)]
+pub trait AllDefined {
+    type Output;
+    fn all_defined(self) -> Option<Self::Output>;
+}
+
+impl<T> AllDefined for Option<T> {
+    type Output = T;
+    fn all_defined(self) -> Option<T> {
+        self
+    }
+}
+
+impl<A: AllDefined> AllDefined for Vec<A> {
+    type Output = Vec<A::Output>;
+    fn all_defined(self) -> Option<Self::Output> {
+        self.into_iter().map(AllDefined::all_defined).collect()
     }
 }
 
@@ -466,6 +528,31 @@ mod tests {
         let nested = vec![vec![Some(1), None], vec![Some(3), Some(4)]];
         assert!(nested.masked_eq(&vec![vec![1, 2], vec![3, 4]]));
         assert!(!nested.masked_eq(&vec![vec![1, 2], vec![3, 5]]));
+    }
+
+    #[test]
+    fn masked_eq_nullable_rejects_undefined_values() {
+        let unknown: Option<i32> = None;
+        assert!(Some(3).masked_eq_nullable(&Some(3)));
+        assert!(!Some(3).masked_eq_nullable(&Some(4)));
+        assert!(!Some(3).masked_eq_nullable(&None));
+        assert!(unknown.masked_eq_nullable(&None));
+        assert!(unknown.masked_eq_nullable(&Some(4)));
+
+        let observed = vec![Some(true), None];
+        assert!(observed.masked_eq_nullable(&vec![Some(true), None]));
+        assert!(!observed.masked_eq_nullable(&vec![None, Some(true)]));
+        assert!(!observed.masked_eq_nullable(&vec![Some(true)]));
+    }
+
+    #[test]
+    fn all_defined_needs_every_cell() {
+        assert_eq!(vec![Some(1), Some(2)].all_defined(), Some(vec![1, 2]));
+        assert_eq!(vec![Some(1), None].all_defined(), None);
+        let nested = vec![vec![Some(1)], vec![Some(2), Some(3)]];
+        assert_eq!(nested.all_defined(), Some(vec![vec![1], vec![2, 3]]));
+        let empty: Vec<Option<i32>> = Vec::new();
+        assert_eq!(empty.all_defined(), Some(vec![]));
     }
 
     #[test]

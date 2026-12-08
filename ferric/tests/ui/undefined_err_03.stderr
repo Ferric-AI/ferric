@@ -1,0 +1,5 @@
+error: index upper bound `size` can be undefined (its dependency ends in `None` or reads a variable that can be undefined); an index bound must be defined in every world
+  --> tests/ui/undefined_err_03.rs:12:20
+   |
+12 |     let cells[i of size] : bool ~ Bernoulli::new(0.5);
+   |                    ^^^^

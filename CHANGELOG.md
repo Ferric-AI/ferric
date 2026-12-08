@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added undefined variables. Ending a dependency, or one of its branches, with
+  `None` makes the variable undefined in that world, as in
+  `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.
+  Anything that reads an undefined variable is undefined too, a world in
+  which an observed variable is undefined is rejected, and queries of
+  variables that can be undefined return `Option<T>` (or `Vec<Option<T>>`).
+- A Ferric variable never has the value `None`: `None` in an observation or a
+  proposal always means the value is unknown. Variables can no longer have an
+  `Option` type, and a dependency can no longer `return`.
+- A proposal that gives a value to an undefined variable, or to a cell past
+  its index bound, now panics with a message naming the variable instead of
+  an index-out-of-bounds error.
 - Fixed user-proposal importance sampling pinning variables in an order that
   changed between builds; a proposed index bound is now always pinned before
   the cells it sizes.

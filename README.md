@@ -138,7 +138,8 @@ generates a small proposer API.  Each model module includes:
   `propose` method returns one `Proposal`.
 
 The proposal's `log_prob` must be the joint log probability of every value supplied in the
-proposal.  Fields left as `None` are drawn from the model prior.  Ferric computes the sample
+proposal.  A field left as `None` means the proposer leaves that value unknown, so it is
+drawn from the model prior.  Ferric computes the sample
 weight as `log p_model(proposed values) - log q(proposed values) + log p(observations | world)`.
 For diagnostics, `importance_sampler_debug::<P>(n)` traces the first `n` worlds, printing
 the proposal, model-prior terms for proposed values, observed likelihood terms, sampled
@@ -243,8 +244,8 @@ let model = indexed_survival::Model {
 ```
 
 Observed indexed stochastic variables use nested vectors with `Option<T>` at
-the leaves. `Some(value)` is an observed value and `None` masks a missing
-entry. Directly observed indexed variables must have constant-valued bounds,
+the leaves. `Some(value)` is an observed value and `None` means the entry's
+value is unknown (not observed). Directly observed indexed variables must have constant-valued bounds,
 or variable bounds that are themselves observed.
 
 An index upper bound may also be stochastic:
@@ -353,6 +354,62 @@ make_model! {
     query all_blip_locations;
 }
 ```
+
+## Undefined variables
+
+Some variables have no value in some worlds. In an urn with no marbles there
+is nothing to draw, so the identity of a drawn marble, and its colour, are
+undefined. To say so, end the dependency, or one of its branches, with `None`:
+
+```rust
+make_model! {
+    name urn;
+    use ferric::distributions::Bernoulli;
+    use ferric::distributions::DiscreteUniform;
+    use ferric::distributions::Poisson;
+
+    const max_marbles : u64;
+    const draws : u64;
+
+    let n : u64 ~ Poisson::new(2.0) max max_marbles;
+    let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
+    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let observed_blue[d of draws] : bool ~ Bernoulli::new(if true_blue[draw[d]] { 0.9 } else { 0.1 });
+
+    observe observed_blue;
+    query n;
+}
+```
+
+The rules:
+
+- A Ferric variable never has the value `None`, so a variable cannot have an
+  `Option` type. `None` therefore means two different things depending on
+  where it appears, and never a value:
+  - In a dependency, `None` means the variable is undefined in this world.
+  - In an observation or a proposal, `None` means the value is unknown.
+- `None` makes a variable undefined only where the dependency produces its
+  value: the whole expression, or the last expression of an if/else branch,
+  a match arm or a block. A `None` anywhere else, such as a function argument,
+  is ordinary Rust.
+- A dependency is an expression, not a function, so it cannot `return`.
+- As in BLOG, anything that reads an undefined variable is undefined too.
+  Above, `observed_blue` reads `draw`, so no `n == 0` check is needed there.
+  A whole-array read such as `draw.iter()` is undefined if any cell is.
+  Reads happen lazily, so a branch that is not taken does not count.
+- An undefined variable can never be observed. A world in which an observed
+  variable is undefined is rejected: rejection sampling draws again, and
+  weighted and importance sampling give it a log weight of `-inf`.
+- A queried variable that can be undefined is returned as an `Option`:
+  `Option<T>` for a scalar and `Vec<Option<T>>` for an indexed variable, with
+  `None` where it is undefined. Variables that are always defined keep their
+  plain types.
+- An index bound must be defined in every world, since it sizes an array.
+- A proposer must leave a variable as `None` wherever it is undefined, and
+  must not propose cells past an index bound. Doing either panics with a
+  message naming the variable.
+- A `None` inside a closure does not make a variable undefined, and a closure
+  cannot read a variable that can be undefined.
 
 ## Available distributions
 
