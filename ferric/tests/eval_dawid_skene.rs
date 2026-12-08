@@ -1,7 +1,9 @@
 // Copyright 2022 The Ferric AI Project Developers
-// Evaluation suite: Dawid-Skene on 200 items and 600 labels, comparing
-// likelihood weighting with importance sampling.  Too slow for CI, so the test
-// is ignored by `cargo test` and run with:
+// Evaluation suite: Dawid-Skene at PPL Bench's default size (2,000 items,
+// 10 annotators, 3 labels per item, half the items held out), comparing
+// likelihood weighting, importance sampling and collapsed Gibbs by the
+// predictive log likelihood (PLL) of the held-out labels.  Too slow for CI,
+// so the test is ignored by `cargo test` and run with:
 //
 //   cargo eval
 
@@ -11,40 +13,39 @@ mod example;
 
 #[test]
 #[ignore = "evaluation suite; run with `cargo eval`"]
-fn dawid_skene_likelihood_weighting_vs_importance_sampling() {
-    let dataset = example::simulate(11, 3, 10, 200, 3, (0.55, 0.85));
-    let num_samples = 100_000;
-    let em_accuracy = dataset.em_accuracy();
-    let lw = example::run_likelihood_weighting(&dataset, num_samples);
-    let is = example::run_importance_sampling(&dataset, num_samples);
-    let truth = &dataset.true_label;
-
+fn dawid_skene_held_out_predictive_log_likelihood() {
+    let dataset = example::simulate(11, example::Hyperparameters::default(), 10, 1000, 1000, 3);
+    let trials = 3;
+    let num_samples = 20_000;
     println!(
-        "Dawid-Skene, {} items, {} labels, {num_samples} samples each",
+        "Dawid-Skene held-out PLL: {} annotators, {} training items ({} labels), {} test items, {trials} trials of {num_samples} samples",
+        dataset.num_annotators,
         dataset.num_items,
-        dataset.label.len()
+        dataset.label.len(),
+        dataset.test_items.len()
     );
-    println!("  EM point estimate:    accuracy {em_accuracy:.3}");
-    println!(
-        "  likelihood weighting: ESS {:9.1}, accuracy {:.3}, {:.1}s",
-        lw.ess,
-        lw.accuracy(truth),
-        lw.seconds
-    );
-    println!(
-        "  importance sampling:  ESS {:9.1}, accuracy {:.3}, {:.1}s",
-        is.ess,
-        is.accuracy(truth),
-        is.seconds
-    );
+    let (checkpoints, reports) = example::compare_pll(&dataset, trials, num_samples);
+    example::print_pll_report(&checkpoints, &reports);
 
-    // Likelihood weighting collapses onto a handful of samples at this size.
-    assert!(lw.ess < 0.001 * num_samples as f64, "LW ESS {}", lw.ess);
-    // The EM-guided sweep keeps a large share of its samples.
-    assert!(is.ess > 0.05 * num_samples as f64, "IS ESS {}", is.ess);
+    let last = checkpoints.len() - 1;
+    let [lw, is, gibbs] = &reports[..] else {
+        panic!("expected three samplers")
+    };
+    let reference = gibbs.mean_pll(last);
+    // Importance sampling reaches the PLL of the collapsed Gibbs reference.
     assert!(
-        is.accuracy(truth) >= em_accuracy - 0.03,
-        "IS accuracy {} well below EM accuracy {em_accuracy}",
-        is.accuracy(truth)
+        (is.mean_pll(last) - reference).abs() < 2.0,
+        "IS PLL {} vs Gibbs {reference}",
+        is.mean_pll(last)
     );
+    // Likelihood weighting stays far below it.
+    assert!(
+        lw.mean_pll(last) < reference - 50.0,
+        "LW PLL {} vs Gibbs {reference}",
+        lw.mean_pll(last)
+    );
+    // The EM-guided sweep keeps a large share of its samples.
+    for &ess in &is.ess {
+        assert!(ess > 0.05 * num_samples as f64, "IS ESS {ess}");
+    }
 }
