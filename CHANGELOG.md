@@ -4,8 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Added a Dawid-Skene annotator model example, with two importance sampling
-  proposers, a simple pseudo-count one and one built from a run of
+- Added a Dawid-Skene annotator model example, with three importance sampling
+  proposers, two simple count-based ones and one built from a run of
   Dawid-Skene EM, checked against the exact posterior. The evaluation suite
   scores them, likelihood weighting, majority vote and EM on 100 simulated data sets by the probability given to each
   item's true class, with effective sample size and runtime.
