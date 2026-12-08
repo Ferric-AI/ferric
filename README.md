@@ -306,10 +306,17 @@ EM Algorithm", *Journal of the Royal Statistical Society, Series C (Applied
 Statistics)* 28(1), 20–28, <https://doi.org/10.2307/2346806>, in its Bayesian
 form with Dirichlet priors. Each crowd label is an (item, annotator, class)
 triple, and each annotator has a confusion matrix over the labels they give.
-The example compares likelihood weighting with importance sampling, whose
-proposer runs Dawid-Skene EM once and then sweeps over the items, against the
-exact posterior on a small simulated data set and against the simulated truth
-on a larger one, and reports the effective sample size of each.
+Its priors and default hyperparameters follow the crowdsourced annotation
+model of PPL Bench (Kulkarni et al. 2020, arXiv:2010.08886). The example runs
+likelihood weighting and importance sampling with two proposers: a simple one
+that draws each item's true class from the prevalence prior plus the item's
+votes, and one that runs Dawid-Skene EM once and then sweeps over the items.
+It checks each against the exact posterior on a small simulated data set. The evaluation suite (`cargo eval`)
+then simulates 100 data sets from the prior and scores each method by the log
+probability it gives each item's true class, a proper scoring rule, as samples
+accumulate. Majority vote and Dawid-Skene EM are the baselines. It reports
+effective sample size and runtime, and writes a plot to
+`target/eval/dawid_skene.svg`.
 
 ### Radar Simulation Sketch
 

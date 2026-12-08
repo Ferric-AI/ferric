@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Added a Dawid-Skene annotator model example, with an importance sampling
-  proposer built from one run of Dawid-Skene EM, checked against the exact
-  posterior and compared with likelihood weighting by effective sample size.
+- Added a Dawid-Skene annotator model example, with two importance sampling
+  proposers, a simple pseudo-count one and one built from a run of
+  Dawid-Skene EM, checked against the exact posterior. The evaluation suite
+  scores them, likelihood weighting, majority vote and EM on 100 simulated data sets by the probability given to each
+  item's true class, with effective sample size and runtime.
 - Added an evaluation suite for runs too slow for CI: ignored tests in
   `ferric/tests/eval_*.rs`, run with `cargo eval`.
 
