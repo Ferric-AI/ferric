@@ -1,0 +1,5 @@
+error: a dependency is an expression, not a function, so it cannot `return`. To make a variable undefined in some worlds, end the dependency (or one of its branches) with `None`
+  --> tests/ui/undefined_err_02.rs:10:36
+   |
+10 |     let half : u64 = { if n == 0 { return None; } n / 2 };
+   |                                    ^^^^^^

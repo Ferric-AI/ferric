@@ -11,17 +11,13 @@ make_model! {
 
     let n : u64 ~ Poisson::new(5.0) max max_marbles;
     let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
+    // With no marbles there is nothing to draw, so each draw is undefined,
+    // and so is everything that reads it.  An undefined variable can never be
+    // observed, so worlds with no marbles are rejected.
     let draw[draw_idx of draws] : i64 ~
-        if n == 0 { DiscreteUniform::new(0, 0) } else { DiscreteUniform::new(0, n as i64 - 1) };
-    let observed_blue[draw_idx of draws] : bool ~ Bernoulli::new(
-        if n == 0 {
-            0.5
-        } else if true_blue[draw[draw_idx]] {
-            0.9
-        } else {
-            0.1
-        }
-    );
+        if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let observed_blue[draw_idx of draws] : bool ~
+        Bernoulli::new(if true_blue[draw[draw_idx]] { 0.9 } else { 0.1 });
 
     let observed_blue_count : u64 =
         observed_blue.iter().filter(|&&is_blue| is_blue).count() as u64;

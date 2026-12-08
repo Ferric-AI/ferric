@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added undefined variables. Ending a dependency, or one of its branches, with
+  `None` makes the variable undefined in that world, as in
+  `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.
+  Anything that reads an undefined variable is undefined too, a world in
+  which an observed variable is undefined is rejected, and queries of
+  variables that can be undefined return `Option<T>` (or `Vec<Option<T>>`).
+- An array is undefined as a whole when one of its index bounds is
+  undefined; queries of such arrays return `Option<Vec<T>>`.
+- Observed arrays may now have a latent index bound. Unknown cells past the
+  bound may be missing, while an observed cell past the bound rejects the
+  world, in rejection sampling and weighted sampling alike (likelihood
+  weighting used to ignore such cells).
+- Likelihood weighting and importance sampling now read an observed value
+  whenever they evaluate that variable, instead of writing observed values
+  into the world first.
+- A Ferric variable never has the value `None`: `None` in an observation or a
+  proposal always means the value is unknown. Variables can no longer have an
+  `Option` type, and a dependency can no longer `return`.
+- A proposal that gives a value to an undefined variable, or to a cell past
+  its index bound, now panics with a message naming the variable instead of
+  an index-out-of-bounds error.
+- User-proposal importance sampling now reads a proposed value whenever it
+  evaluates that variable, instead of writing every proposed value into the
+  world first. Previously a proposed index bound could be written after the
+  cells it sizes, in an order that changed between builds, so those cells
+  were sized by a prior draw of the bound.
+
 ## [0.2.1] - 2026-05-10
 
 - Changed `Proposer` trait: `initialize(&mut self, data)` is replaced by an associated
