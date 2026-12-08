@@ -477,3 +477,190 @@ fn observed_deterministic_arrays_may_leave_undefined_cells_unknown() {
     // coin[1] is unconstrained.
     assert!((1_700..2_300).contains(&heads_1), "heads at 1: {heads_1}");
 }
+
+// An array whose index bound can be undefined.  Without a box there is no
+// count, so `item` does not exist at all, and neither does anything that
+// reads it.
+make_model! {
+    name boxed;
+    use ferric::distributions::Bernoulli;
+    use ferric::distributions::Poisson;
+
+    let has_box : bool ~ Bernoulli::new(0.4);
+    let size : u64 ~ if has_box { Poisson::new(2.0) } else { None } max 4;
+    let item[i of size] : bool ~ Bernoulli::new(0.5);
+
+    observe item;
+    query has_box;
+    query size;
+}
+
+// The same arrays with nothing observed, querying the array, a deterministic
+// array that reads it cell by cell, and a scalar that reads it whole.
+make_model! {
+    name boxed_prior;
+    use ferric::distributions::Bernoulli;
+    use ferric::distributions::Poisson;
+
+    let has_box : bool ~ Bernoulli::new(0.4);
+    let size : u64 ~ if has_box { Poisson::new(2.0) } else { None } max 4;
+    let item[i of size] : bool ~ Bernoulli::new(0.5);
+    let flipped[i of size] : bool = !item[i];
+    let total : u64 = item.iter().filter(|&&blue| blue).count() as u64;
+
+    query has_box;
+    query size;
+    query item;
+    query flipped;
+    query total;
+}
+
+fn boxed_model(item: Vec<Option<bool>>) -> boxed::Model {
+    boxed::Model { item }
+}
+
+/// Weighted P(has_box) from (has_box, log weight) pairs.
+fn weighted_fraction(samples: impl Iterator<Item = (bool, f64)>) -> f64 {
+    let (flags, log_weights): (Vec<bool>, Vec<f64>) = samples.unzip();
+    let values: Vec<f64> = flags.iter().map(|&f| f as u8 as f64).collect();
+    ferric::weighted_mean(&values, &log_weights)
+}
+
+#[test]
+fn arrays_are_undefined_when_their_bound_is() {
+    let model = boxed_prior::Model {};
+    let mut without_box = 0;
+    for sample in model.sample_iter().take(5_000) {
+        let size: Option<u64> = sample.size;
+        let item: Option<Vec<bool>> = sample.item;
+        // `flipped` reads `item`, which can be undefined, so its cells are
+        // typed as possibly undefined too.
+        let flipped: Option<Vec<Option<bool>>> = sample.flipped;
+        let total: Option<u64> = sample.total;
+        if sample.has_box {
+            let n = size.expect("a box has a size") as usize;
+            let item = item.expect("a box has items");
+            assert_eq!(item.len(), n);
+            let flipped = flipped.expect("flipped reads defined items");
+            assert!(item.iter().zip(&flipped).all(|(a, b)| Some(!*a) == *b));
+            assert_eq!(total, Some(item.iter().filter(|&&b| b).count() as u64));
+        } else {
+            without_box += 1;
+            assert_eq!(size, None);
+            assert_eq!(item, None);
+            assert_eq!(flipped, None);
+            assert_eq!(total, None);
+        }
+    }
+    // Worlds without a box have prior mass 0.6.
+    assert!((without_box as f64 / 5_000.0 - 0.6).abs() < 0.05);
+}
+
+#[test]
+fn observing_an_array_with_no_known_cells_rejects_worlds_where_it_is_undefined() {
+    // Observing `item` says it exists, even when none of its values are
+    // known, so every world without a box gets zero posterior mass.  Unknown
+    // cells past the count may be missing.
+    for observed in [vec![], vec![None, None, None]] {
+        for sample in boxed_model(observed.clone()).sample_iter().take(2_000) {
+            assert!(sample.has_box, "rejection kept a world with no box");
+        }
+        let lw = weighted_fraction(
+            boxed_model(observed.clone())
+                .weighted_sample_iter()
+                .take(20_000)
+                .map(|s| (s.sample.has_box, s.log_weight)),
+        );
+        assert_eq!(lw, 1.0, "likelihood weighting gave no-box worlds weight");
+        let is = weighted_fraction(
+            boxed_model(observed)
+                .importance_sampler::<ProposeHasBox>()
+                .take(20_000)
+                .map(|s| (s.sample.has_box, s.log_weight)),
+        );
+        assert_eq!(is, 1.0, "importance sampling gave no-box worlds weight");
+    }
+}
+
+/// Proposes whether there is a box, fair odds, and leaves the rest unknown.
+struct ProposeHasBox;
+
+impl boxed::Proposer<R> for ProposeHasBox {
+    fn new(_data: &boxed::ObservedData) -> Self {
+        ProposeHasBox
+    }
+
+    fn propose(&mut self, rng: &mut R) -> boxed::Proposal {
+        let mut proposal = boxed::Proposal::new(0.5f64.ln());
+        proposal.has_box = Some(rng.gen_bool(0.5));
+        proposal
+    }
+}
+
+/// Proposes items without a box.
+struct ProposeItemsWithoutBox;
+
+impl boxed_prior::Proposer<R> for ProposeItemsWithoutBox {
+    fn new(_data: &boxed_prior::ObservedData) -> Self {
+        ProposeItemsWithoutBox
+    }
+
+    fn propose(&mut self, _rng: &mut R) -> boxed_prior::Proposal {
+        let mut proposal = boxed_prior::Proposal::new(0.0);
+        proposal.has_box = Some(false);
+        proposal.item = vec![Some(true)];
+        proposal
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "Ferric proposal gives `item[0]` a value, but it is undefined in this world"
+)]
+fn proposing_cells_of_an_undefined_array_panics() {
+    let model = boxed_prior::Model {};
+    for _ in model.importance_sampler::<ProposeItemsWithoutBox>().take(1) {}
+}
+
+#[test]
+fn observed_cells_past_the_bound_reject_the_world() {
+    // Observing item[1] needs at least two items, so P(size | item) is the
+    // truncated Poisson(2) restricted to size >= 2.
+    let observed = vec![None, Some(true)];
+    let pmf = |k: u64| 2.0f64.powi(k as i32) / (1..=k).product::<u64>() as f64;
+    let joint: Vec<f64> = (0..=4u64)
+        .map(|k| if k >= 2 { pmf(k) * 0.5 } else { 0.0 })
+        .collect();
+    let z: f64 = joint.iter().sum();
+    let exact_mean: f64 = joint
+        .iter()
+        .enumerate()
+        .map(|(k, p)| k as f64 * p / z)
+        .sum();
+
+    let rejection: Vec<f64> = boxed_model(observed.clone())
+        .sample_iter()
+        .take(20_000)
+        .map(|s| s.size.expect("observed items need a size") as f64)
+        .collect();
+    let rejection_mean = rejection.iter().sum::<f64>() / rejection.len() as f64;
+    assert!(rejection.iter().all(|&k| k >= 2.0));
+
+    let (counts, log_weights): (Vec<f64>, Vec<f64>) = boxed_model(observed)
+        .weighted_sample_iter()
+        .take(100_000)
+        .filter(|s| s.log_weight > f64::NEG_INFINITY)
+        .map(|s| {
+            (
+                s.sample.size.expect("kept worlds have a size") as f64,
+                s.log_weight,
+            )
+        })
+        .unzip();
+    assert!(counts.iter().all(|&k| k >= 2.0));
+    let lw_mean = ferric::weighted_mean(&counts, &log_weights);
+
+    println!("exact {exact_mean:.4}, rejection {rejection_mean:.4}, lw {lw_mean:.4}");
+    assert!((rejection_mean - exact_mean).abs() < 0.05);
+    assert!((lw_mean - exact_mean).abs() < 0.05);
+}

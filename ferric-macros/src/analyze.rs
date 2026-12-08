@@ -33,8 +33,11 @@ pub struct VariableIR {
     pub is_observed: bool,
     /// `true` if the variable can be undefined in some world: its dependency
     /// ends in `None` on some branch, or it reads a variable that can be
-    /// undefined.
+    /// undefined.  For an indexed variable this is about its cells.
     pub is_nullable: bool,
+    /// `true` if the whole array can be undefined in some world, because one
+    /// of its index bounds can be.  Always `false` for a scalar.
+    pub bound_nullable: bool,
     pub order: usize,
 }
 
@@ -97,6 +100,7 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
             is_queried: false,
             is_observed: false,
             is_nullable: false,
+            bound_nullable: false,
             order: stmt.order,
         };
         variables.insert(var_name, variable);
@@ -149,7 +153,6 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
     validate_indices_and_mark_max_bounds(&mut variables, &consts)?;
     validate_no_option_types(&variables)?;
     mark_nullable_variables(&mut variables);
-    validate_nullable_uses(&variables)?;
 
     Ok(ModelIR {
         model_ident: ast.model_ident,
@@ -317,11 +320,15 @@ pub fn referenced_variables(
     }
 }
 
-/// Mark every variable that can be undefined: those whose dependency ends in
-/// `None`, and, as in BLOG, every variable that reads one of them.
+/// Mark every variable that can be undefined.  A variable's cells can be
+/// undefined when its dependency ends in `None` or, as in BLOG, reads a
+/// variable that can be undefined.  A whole array is undefined when one of
+/// its index bounds is.
 fn mark_nullable_variables(variables: &mut HashMap<String, VariableIR>) {
     let mut reads = HashMap::<String, HashSet<String>>::new();
+    let mut bounds = HashMap::<String, Vec<String>>::new();
     let mut nullable = HashSet::<String>::new();
+    let mut bound_nullable = HashSet::<String>::new();
     for (name, variable) in variables.iter() {
         let scoped: Vec<Ident> = variable
             .indices
@@ -331,50 +338,42 @@ fn mark_nullable_variables(variables: &mut HashMap<String, VariableIR>) {
         let mut refs = HashSet::new();
         referenced_variables(&variable.dependency, variables, &scoped, &mut refs);
         reads.insert(name.clone(), refs);
+        bounds.insert(
+            name.clone(),
+            variable
+                .indices
+                .iter()
+                .map(|idx| idx.upper_ident.to_string())
+                .collect(),
+        );
         if says_return_none(&variable.dependency) {
             nullable.insert(name.clone());
         }
     }
     loop {
-        let newly: Vec<String> = reads
+        let undefinable = |name: &String| nullable.contains(name) || bound_nullable.contains(name);
+        let newly_nullable: Vec<String> = reads
             .iter()
-            .filter(|(name, refs)| {
-                !nullable.contains(*name) && refs.iter().any(|r| nullable.contains(r))
+            .filter(|(name, refs)| !nullable.contains(*name) && refs.iter().any(undefinable))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let newly_bound_nullable: Vec<String> = bounds
+            .iter()
+            .filter(|(name, upper)| {
+                !bound_nullable.contains(*name) && upper.iter().any(undefinable)
             })
             .map(|(name, _)| name.clone())
             .collect();
-        if newly.is_empty() {
+        if newly_nullable.is_empty() && newly_bound_nullable.is_empty() {
             break;
         }
-        nullable.extend(newly);
+        nullable.extend(newly_nullable);
+        bound_nullable.extend(newly_bound_nullable);
     }
-    for name in nullable {
-        if let Some(variable) = variables.get_mut(&name) {
-            variable.is_nullable = true;
-        }
+    for (name, variable) in variables.iter_mut() {
+        variable.is_nullable = nullable.contains(name);
+        variable.bound_nullable = bound_nullable.contains(name);
     }
-}
-
-/// An index bound sizes an array, so it must exist in every world.
-fn validate_nullable_uses(variables: &HashMap<String, VariableIR>) -> Result<(), Error> {
-    let mut ordered: Vec<&VariableIR> = variables.values().collect();
-    ordered.sort_by_key(|variable| variable.order);
-    for variable in ordered {
-        for index in variable.indices.iter() {
-            if let Some(bound) = variables.get(&index.upper_ident.to_string())
-                && bound.is_nullable
-            {
-                return Err(Error::new(
-                    index.upper_ident.span(),
-                    format!(
-                        "index upper bound `{}` can be undefined (its dependency ends in `None` or reads a variable that can be undefined); an index bound must be defined in every world",
-                        bound.var_ident
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn validate_indices_and_mark_max_bounds(
@@ -430,15 +429,6 @@ fn validate_indices_and_mark_max_bounds(
                                 ),
                             ));
                         }
-                    }
-                    if variable.is_observed && !bound_var.is_observed {
-                        return Err(Error::new(
-                            index.upper_ident.span(),
-                            format!(
-                                "observed indexed variable `{}` requires index bound `{}` to be observed or constant",
-                                variable.var_ident, upper_name
-                            ),
-                        ));
                     }
                 }
             }
@@ -654,7 +644,8 @@ fn test_analyze_errors() {
         .is_err()
     );
 
-    // observed indexed variables need observed or constant bounds
+    // an observed array's index bound may be latent: observed cells past the
+    // bound reject the world, and unknown ones may be missing
     assert!(
         analyze(
             parse2::<ModelAst>(quote!(
@@ -665,7 +656,7 @@ fn test_analyze_errors() {
             ))
             .unwrap()
         )
-        .is_err()
+        .is_ok()
     );
 
     // at most two stochastic index bounds are currently supported
@@ -939,21 +930,25 @@ fn test_analyze_undefined_variables() {
     .expect("Option-typed variable must be rejected");
     assert!(err.to_string().contains("cannot have an `Option` type"));
 
-    // An index bound must exist in every world.
-    let err = analyze(
+    // An array is undefined when its index bound is; its cells can still be
+    // defined whenever the array is.
+    let ir = analyze(
         parse2::<ModelAst>(quote!(
-            name bad;
+            name bounds;
             use ferric::distributions::Bernoulli;
             const flag : bool;
             let count : u64 = if flag { None } else { 3 };
             let cells[i of count] : bool ~ Bernoulli::new(0.5);
+            let flipped[i of count] : bool = !cells[i];
+            let total : u64 = cells.iter().filter(|&&c| c).count() as u64;
         ))
         .unwrap(),
     )
-    .err()
-    .expect("undefined index bound must be rejected");
-    assert!(
-        err.to_string()
-            .contains("an index bound must be defined in every world")
-    );
+    .unwrap();
+    let cells = &ir.variables["cells"];
+    assert!(cells.bound_nullable && !cells.is_nullable);
+    let flipped = &ir.variables["flipped"];
+    assert!(flipped.bound_nullable && flipped.is_nullable);
+    let total = &ir.variables["total"];
+    assert!(!total.bound_nullable && total.is_nullable);
 }

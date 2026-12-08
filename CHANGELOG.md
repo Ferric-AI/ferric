@@ -10,6 +10,15 @@ All notable changes to this project will be documented in this file.
   Anything that reads an undefined variable is undefined too, a world in
   which an observed variable is undefined is rejected, and queries of
   variables that can be undefined return `Option<T>` (or `Vec<Option<T>>`).
+- An array is undefined as a whole when one of its index bounds is
+  undefined; queries of such arrays return `Option<Vec<T>>`.
+- Observed arrays may now have a latent index bound. Unknown cells past the
+  bound may be missing, while an observed cell past the bound rejects the
+  world, in rejection sampling and weighted sampling alike (likelihood
+  weighting used to ignore such cells).
+- Likelihood weighting and importance sampling now read an observed value
+  whenever they evaluate that variable, instead of writing observed values
+  into the world first.
 - A Ferric variable never has the value `None`: `None` in an observation or a
   proposal always means the value is unknown. Variables can no longer have an
   `Option` type, and a dependency can no longer `return`.

@@ -51,12 +51,10 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut var_fields = Vec::<TokenStream>::new();
     let mut var_inits = Vec::<TokenStream>::new();
     let mut reset_stmts = Vec::<TokenStream>::new();
-    let mut reset_for_weighted_stmts = Vec::<TokenStream>::new();
     let mut bound_log_cum_fields = Vec::<TokenStream>::new();
     let mut bound_log_cum_inits = Vec::<TokenStream>::new();
     let mut bound_log_cum_reset_stmts = Vec::<TokenStream>::new();
-    let mut weighted_pin_stmts = Vec::<TokenStream>::new();
-    let mut importance_observed_pin_stmts = Vec::<TokenStream>::new();
+    let mut observed_value_methods = Vec::<TokenStream>::new();
     let mut eval_methods = Vec::<TokenStream>::new();
     let mut query_fields = Vec::<TokenStream>::new();
     let mut query_sample_fields = Vec::<TokenStream>::new();
@@ -144,6 +142,9 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         if variable.is_observed {
             let obs_ident = &variable.var_ident;
             let obs_field = format_ident!("obs_{}", &variable.var_ident);
+            if variable.is_stochastic {
+                observed_value_methods.push(observed_value_method(variable));
+            }
             let obs_type = observed_type(&variable.type_ident, variable.indices.len());
             obs_model_fields.push(quote! { pub #obs_ident: #obs_type, });
             observed_data_fields.push(quote! { pub #obs_ident: #obs_type, });
@@ -173,12 +174,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                     &ir.consts,
                     Some(quote! { bound_log_cum }),
                 );
-                weighted_pin_stmts.push(quote! {
-                    self.#var_ident = FeOption::Known(self.#obs_field.clone());
-                });
-                importance_observed_pin_stmts.push(quote! {
-                    self.#var_ident = FeOption::Known(self.#obs_field.clone());
-                });
                 let bound_log_cum = if variable.max_expr.is_some() {
                     let eval_bound = bound_log_cum_eval_ident(variable);
                     quote! { let bound_log_cum = self.#eval_bound(); }
@@ -207,14 +202,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                     &ir.consts,
                 ));
             } else if variable.is_stochastic {
-                reset_for_weighted_stmts.push(quote! {
-                    self.#var_ident = FeOption::Unknown;
-                });
-                importance_observed_pin_stmts.push(indexed_observed_pin_stmt(
-                    variable,
-                    &ir.variables,
-                    &ir.consts,
-                ));
                 weighted_log_terms.push(array_weighted_log_term(
                     variable,
                     &ir.variables,
@@ -226,11 +213,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                     &ir.consts,
                 ));
             } else {
-                // Deterministic observed: reset to Unknown in reset_for_weighted so it gets
-                // re-evaluated from the freshly sampled stochastic variables.
-                reset_for_weighted_stmts.push(quote! {
-                    self.#var_ident = FeOption::Unknown;
-                });
                 importance_det_observation_checks.push(quote! {
                     {
                         let sampled = self.#eval_var();
@@ -241,10 +223,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 });
                 trace_det_observation_checks.push(trace_det_observation_check(variable));
             }
-        } else {
-            reset_for_weighted_stmts.push(quote! {
-                self.#var_ident = FeOption::Unknown;
-            });
         }
     }
 
@@ -523,7 +501,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             self.reset_for_importance();
             let proposal = std::sync::Arc::new(proposer.propose(&mut self.rng));
             self.__ferric_proposal = Some(proposal.clone());
-            #(#importance_observed_pin_stmts)*
 
             let mut log_weight = -proposal.log_prob;
             #(#proposal_prior_log_terms)*
@@ -555,7 +532,6 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             println!("proposal:");
             println!("  log_prob = {:.12}", proposal.log_prob);
             #(#trace_proposal_fields)*
-            #(#importance_observed_pin_stmts)*
 
             let mut log_weight = -proposal.log_prob;
             let mut model_prior_log_prob = 0.0f64;
@@ -647,6 +623,11 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 /// instead of sampling it, so variables can be evaluated in
                 /// any order.
                 __ferric_proposal: Option<std::sync::Arc<Proposal>>,
+                /// `true` while weighting samples by their observations:
+                /// evaluating a stochastic observed variable then reads its
+                /// observed value instead of sampling it.  Rejection sampling
+                /// leaves it `false` and compares sampled values instead.
+                __ferric_use_observations: bool,
                 #(#const_world_fields)*
                 #(#var_fields)*
                 #(#bound_log_cum_fields)*
@@ -666,6 +647,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                     World {
                         rng: rng,
                         __ferric_proposal: None,
+                        __ferric_use_observations: false,
                         #(#const_new_inits)*
                         #(#var_inits)*
                         #(#bound_log_cum_inits)*
@@ -675,28 +657,26 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
                 pub fn reset(&mut self) {
                     self.__ferric_proposal = None;
+                    self.__ferric_use_observations = false;
                     #(#reset_stmts)*
                     #(#bound_log_cum_reset_stmts)*
                 }
 
-                /// Like `reset`, but pins every stochastic observed variable to its
-                /// known value and resets everything else (including deterministic
-                /// variables) to Unknown so they are re-evaluated from the freshly
-                /// sampled stochastic latents.
+                /// Like `reset`, but evaluating a stochastic observed variable
+                /// then reads its observed value instead of sampling it.
                 ///
-                /// Used by importance sampling.
+                /// Used by likelihood weighting.
                 fn reset_for_weighted(&mut self) {
-                    self.__ferric_proposal = None;
-                    #(#reset_for_weighted_stmts)*
-                    #(#bound_log_cum_reset_stmts)*
-                    #(#weighted_pin_stmts)*
+                    self.reset();
+                    self.__ferric_use_observations = true;
                 }
 
                 /// Resets the world before user-proposal importance sampling.
+                /// As in likelihood weighting, observed values are read
+                /// instead of sampled.
                 fn reset_for_importance(&mut self) {
-                    self.__ferric_proposal = None;
-                    #(#reset_for_weighted_stmts)*
-                    #(#bound_log_cum_reset_stmts)*
+                    self.reset();
+                    self.__ferric_use_observations = true;
                 }
 
                 /// Draw one exact posterior sample via rejection sampling.
@@ -718,6 +698,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 #importance_sample_method
 
                 #(#proposed_value_methods)*
+                #(#observed_value_methods)*
 
                 #active_eval_method
 
@@ -835,58 +816,61 @@ fn trace_sample_field(variable: &VariableIR) -> TokenStream {
     }
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn indexed_observed_pin_stmt(
-    variable: &VariableIR,
-    variables: &HashMap<String, VariableIR>,
-    consts: &HashMap<String, ConstantIR>,
-) -> TokenStream {
-    let var_ident = format_ident!("var_{}", variable.var_ident);
+/// A method returning the observed value of one cell of a stochastic
+/// observed variable while samples are weighted by their observations, or
+/// `None` when rejection sampling is running or that cell is not observed.
+/// Evaluation calls it before sampling, so the observed value is used
+/// whenever the variable is first evaluated, whatever the order.
+fn observed_value_method(variable: &VariableIR) -> TokenStream {
+    let method = observed_value_ident(variable);
     let obs_field = format_ident!("obs_{}", variable.var_ident);
-    let init_cache = cache_initializer_for_variable(variable, variables, consts);
-    let loops = indexed_observed_pin_loop(0, variable, quote! { &self.#obs_field });
+    let base = &variable.type_ident;
+    let indices = index_idents(variable);
+    let params: Vec<_> = indices.iter().map(|ident| quote! { #ident: u64 }).collect();
+    let lookup = if indices.is_empty() {
+        quote! { Some(self.#obs_field.clone()) }
+    } else {
+        let mut lookup = quote! { Some(&self.#obs_field) };
+        for idx in &indices {
+            lookup = quote! { #lookup.and_then(|cells| cells.get(#idx as usize)) };
+        }
+        quote! { #lookup.and_then(|value| value.clone()) }
+    };
     quote! {
-        {
-            if self.#var_ident.is_unknown() {
-                let cache = #init_cache;
-                self.#var_ident = FeOption::Known(cache);
+        fn #method(&self, #(#params),*) -> Option<#base> {
+            if !self.__ferric_use_observations {
+                return None;
             }
-            let cache = match &mut self.#var_ident {
-                FeOption::Known(cache) => cache,
-                FeOption::Null | FeOption::Evaluating => unreachable!("indexed variables use per-cell breadcrumbs"),
-                FeOption::Unknown => unreachable!("indexed cache was initialized above"),
-            };
-            #loops
+            #lookup
         }
     }
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn indexed_observed_pin_loop(
-    level: usize,
-    variable: &VariableIR,
-    obs_ref: TokenStream,
-) -> TokenStream {
-    if level == variable.indices.len() {
-        let access = indexed_access(quote! { cache }, variable);
-        return quote! {
-            if let Some(__ferric_observed_value) = (#obs_ref).as_ref() {
-                #access = FeOption::Known(__ferric_observed_value.clone());
-            }
-        };
-    }
+fn observed_value_ident(variable: &VariableIR) -> Ident {
+    format_ident!("__ferric_observed_{}", variable.var_ident)
+}
 
-    let zero_idx = loop_ident(level);
-    let idx = index_ident(variable, level);
-    let item = obs_item_ident(level);
-    let inner = indexed_observed_pin_loop(level + 1, variable, quote! { #item });
-    quote! {
-        for (#zero_idx, #item) in (#obs_ref).iter().enumerate() {
-            let #idx = #zero_idx as u64;
-            let _ = #idx;
-            #inner
-        }
+/// For an array whose index bounds can be undefined, an expression that is
+/// `true` when every bound is defined in this world, so the array exists.
+/// `None` for every other variable.
+fn array_defined_expr(
+    variable: &VariableIR,
+    variables: &HashMap<String, VariableIR>,
+) -> Option<TokenStream> {
+    if !variable.bound_nullable {
+        return None;
     }
+    let checks = variable.indices.iter().filter_map(|index| {
+        let name = index.upper_ident.to_string();
+        match variables.get(&name) {
+            Some(bound) if bound.is_nullable => {
+                let eval = format_ident!("eval_{}", index.upper_ident);
+                Some(quote! { self.#eval().is_some() })
+            }
+            _ => None,
+        }
+    });
+    Some(quote! { (true #(&& #checks)*) })
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -971,12 +955,25 @@ fn trace_array_observed_log_term(
         quote! { &#obs_local },
         bound_log_cum_ref,
     );
-    quote! {
+    let term = quote! {
         {
             let #obs_local = self.#obs_field.clone();
             #bound_log_cum_prelude
             #body
         }
+    };
+    let label = variable.var_ident.to_string();
+    match array_defined_expr(variable, variables) {
+        Some(defined) => quote! {
+            if #defined {
+                #term
+            } else {
+                log_weight += f64::NEG_INFINITY;
+                observed_log_prob += f64::NEG_INFINITY;
+                println!("  likelihood {}: undefined in this world, log_prob = -inf", #label);
+            }
+        },
+        None => term,
     }
 }
 
@@ -1042,6 +1039,8 @@ fn trace_array_observed_log_loop(
     let idx = index_ident(variable, level);
     let item = obs_item_ident(level);
     let bound = bound_expr(&variable.indices[level].upper_ident, variables, consts);
+    let label = variable.var_ident.to_string();
+    let bound_name = variable.indices[level].upper_ident.to_string();
     let inner = trace_array_observed_log_loop(
         level + 1,
         variable,
@@ -1055,7 +1054,18 @@ fn trace_array_observed_log_loop(
             let #idx = #zero_idx as u64;
             let _ = #idx;
             if #idx >= #bound {
-                break;
+                // Cells past the bound do not exist in this world.  Unknown
+                // ones may be missing, but an observed one rejects the world.
+                if !ferric::ObservesNothing::observes_nothing(#item) {
+                    log_weight += f64::NEG_INFINITY;
+                    observed_log_prob += f64::NEG_INFINITY;
+                    println!(
+                        "  likelihood {} observes a cell past index bound `{}`: log_prob = -inf",
+                        #label,
+                        #bound_name
+                    );
+                }
+                continue;
             }
             #inner
         }
@@ -1095,6 +1105,21 @@ fn observation_matches(
     observed: TokenStream,
     sampled: TokenStream,
 ) -> TokenStream {
+    if variable.bound_nullable {
+        // The whole array can be undefined, and then it matches nothing.
+        let inner = match variable.is_nullable {
+            false => quote! { ferric::MaskedEq::masked_eq(&#observed, __ferric_array) },
+            true => {
+                quote! { ferric::MaskedEqNullable::masked_eq_nullable(&#observed, __ferric_array) }
+            }
+        };
+        return quote! {
+            match &#sampled {
+                Some(__ferric_array) => #inner,
+                None => false,
+            }
+        };
+    }
     match (variable.indices.is_empty(), variable.is_nullable) {
         (true, false) => quote! { #observed == #sampled },
         (true, true) => quote! { #sampled.as_ref() == Some(&#observed) },
@@ -1115,6 +1140,14 @@ fn proposal_cell_bound_checks(
     consts: &HashMap<String, ConstantIR>,
 ) -> TokenStream {
     let label = cell_label(variable);
+    let array_check = array_defined_expr(variable, variables).map(|defined| {
+        let undefined = proposal_undefined_panic(variable);
+        quote! {
+            if !#defined {
+                #undefined
+            }
+        }
+    });
     let checks = variable.indices.iter().enumerate().map(|(lvl, index)| {
         let idx = index_ident(variable, lvl);
         let index_name = idx.to_string();
@@ -1135,7 +1168,7 @@ fn proposal_cell_bound_checks(
             }
         }
     });
-    quote! { #(#checks)* }
+    quote! { #array_check #(#checks)* }
 }
 
 // A proposer may only give values to variables that exist in the world it
@@ -1462,9 +1495,14 @@ fn bound_expr(
     if let Some(konst) = consts.get(&name) {
         let field = const_field_ident(konst);
         quote! { self.#field }
-    } else if variables.contains_key(&name) {
+    } else if let Some(bound) = variables.get(&name) {
         let eval = format_ident!("eval_{}", upper);
-        quote! { self.#eval() }
+        if bound.is_nullable {
+            // Only used where the array was checked to exist.
+            quote! { self.#eval().expect("index bound is defined where its array exists") }
+        } else {
+            quote! { self.#eval() }
+        }
     } else {
         quote! { #upper }
     }
@@ -1522,8 +1560,18 @@ fn bound_log_cum_method_for(
             dist.log_cum_prob(&max_value)
         };
         let normalizer_array = nested_array_expr(0, variable, variables, consts, body);
+        // An array that does not exist has no cells to normalize.
+        let array_guard = match array_defined_expr(variable, variables) {
+            Some(defined) => quote! {
+                if !#defined {
+                    return Vec::new();
+                }
+            },
+            None => quote! {},
+        };
         quote! {
             pub fn #eval_ident(&mut self) -> #value_ty {
+                #array_guard
                 if self.#field_ident.is_unknown() {
                     let log_cum_probs = #normalizer_array;
                     self.#field_ident = FeOption::Known(log_cum_probs);
@@ -1559,7 +1607,7 @@ fn eval_methods_for(
     let eval_ident = format_ident!("eval_{}", variable.var_ident);
     let var_ident = format_ident!("var_{}", variable.var_ident);
     let value_ty = eval_value_type(variable);
-    let cell_ty = eval_cell_type(variable);
+    let cell_ty = eval_at_type(variable);
     let base_ty = &variable.type_ident;
     let dep = &variable.dependency;
     let scoped_indices = index_idents(variable);
@@ -1623,45 +1671,32 @@ fn eval_methods_for(
         } else {
             quote! { dist.sample(&mut self.rng) }
         };
-        // A proposed variable takes the proposal's value when it has one and
-        // is sampled otherwise.  A variable that can be undefined still runs
-        // its dependency first, since a proposed value never makes it defined
-        // (the proposal's prior term reports that mistake).
-        let (proposed, value_or_sample) = if variable.is_observed {
-            (quote! {}, quote! { { #sample_expr } })
+        // A stochastic variable takes a pinned value when it has one, and is
+        // sampled otherwise: a latent variable's proposed value during
+        // importance sampling, or an observed variable's observed value while
+        // samples are weighted.  A variable that can be undefined still runs
+        // its dependency first, since a pinned value never makes it defined.
+        let pinned_ident = if variable.is_observed {
+            observed_value_ident(variable)
         } else {
-            let proposed_ident = proposed_value_ident(variable);
-            (
-                quote! { let __ferric_proposed = self.#proposed_ident(#(#scoped_indices),*); },
-                quote! {
-                    match __ferric_proposed {
-                        Some(value) => value,
-                        None => { #sample_expr }
-                    }
-                },
-            )
+            proposed_value_ident(variable)
         };
         if variable.is_nullable {
             quote! {
                 {
-                    #proposed
+                    let __ferric_pinned = self.#pinned_ident(#(#scoped_indices),*);
                     match self.#eval_dist_ident(#(#scoped_indices),*) {
-                        Some(dist) => Some(#value_or_sample),
+                        Some(dist) => Some(match __ferric_pinned {
+                            Some(value) => value,
+                            None => { #sample_expr }
+                        }),
                         None => None,
                     }
                 }
             }
-        } else if variable.is_observed {
-            quote! {
-                {
-                    let dist = self.#eval_dist_ident(#(#scoped_indices),*);
-                    #sample_expr
-                }
-            }
         } else {
-            let proposed_ident = proposed_value_ident(variable);
             quote! {
-                match self.#proposed_ident(#(#scoped_indices),*) {
+                match self.#pinned_ident(#(#scoped_indices),*) {
                     Some(value) => value,
                     None => {
                         let dist = self.#eval_dist_ident(#(#scoped_indices),*);
@@ -1726,15 +1761,48 @@ fn eval_methods_for(
     let eval_at_ident = eval_at_ident(variable);
     let cache_initializer = cache_initializer_for_variable(variable, variables, consts);
     let access = indexed_access(quote! { cache }, variable);
-    let sample_array = nested_array_expr(
-        0,
-        variable,
-        variables,
-        consts,
-        quote! { self.#eval_at_ident(#(#scoped_indices),*) },
-    );
+    // When an index bound can be undefined, so can the whole array: both
+    // methods return `None` first, and `eval_at` returns an `Option` even if
+    // the cells are always defined when the array is.
+    let (array_guard, wrap_array, cell_read, at_known_ret, at_return) = match array_defined_expr(
+        variable, variables,
+    ) {
+        Some(defined) => (
+            quote! {
+                if !#defined {
+                    return None;
+                }
+            },
+            true,
+            if variable.is_nullable {
+                quote! { self.#eval_at_ident(#(#scoped_indices),*) }
+            } else {
+                quote! { self.#eval_at_ident(#(#scoped_indices),*).expect("the array exists, so its cells are defined") }
+            },
+            quote! { Some(value.clone()) },
+            if variable.is_nullable {
+                quote! { computed }
+            } else {
+                quote! { Some(computed) }
+            },
+        ),
+        None => (
+            quote! {},
+            false,
+            quote! { self.#eval_at_ident(#(#scoped_indices),*) },
+            known_ret.clone(),
+            quote! { computed },
+        ),
+    };
+    let sample_array = nested_array_expr(0, variable, variables, consts, cell_read);
+    let sample_array = if wrap_array {
+        quote! { Some(#sample_array) }
+    } else {
+        sample_array
+    };
     quote! {
         pub fn #eval_ident(&mut self) -> #value_ty {
+            #array_guard
             if self.#var_ident.is_unknown() {
                 let cache = #cache_initializer;
                 self.#var_ident = FeOption::Known(cache);
@@ -1743,6 +1811,7 @@ fn eval_methods_for(
         }
 
         pub fn #eval_at_ident(&mut self, #(#index_params),*) -> #cell_ty {
+            #array_guard
             if self.#var_ident.is_unknown() {
                 let cache = #cache_initializer;
                 self.#var_ident = FeOption::Known(cache);
@@ -1753,7 +1822,7 @@ fn eval_methods_for(
                     _ => unreachable!("indexed cache was initialized above"),
                 };
                 match &#access {
-                    FeOption::Known(value) => return #known_ret,
+                    FeOption::Known(value) => return #at_known_ret,
                     #undefined_arm
                     FeOption::Evaluating => #loop_panic,
                     FeOption::Unknown => {}
@@ -1776,7 +1845,7 @@ fn eval_methods_for(
                 };
                 #access = #store;
             }
-            computed
+            #at_return
         }
 
         #helper_method
@@ -1787,8 +1856,8 @@ fn eval_dist_ident(variable: &VariableIR) -> Ident {
     format_ident!("evaldist_{}", variable.var_ident)
 }
 
-/// The type of one cell's value as generated code returns it: `T`, or
-/// `Option<T>` when the variable can be undefined.
+/// The type of one cell's value inside an array, or of a scalar: `T`, or
+/// `Option<T>` when the cells can be undefined.
 fn eval_cell_type(variable: &VariableIR) -> TokenStream {
     let base = &variable.type_ident;
     if variable.is_nullable {
@@ -1798,12 +1867,26 @@ fn eval_cell_type(variable: &VariableIR) -> TokenStream {
     }
 }
 
+/// The type `eval_at_x` returns: `Option<T>` when the cell or its whole
+/// array can be undefined.
+fn eval_at_type(variable: &VariableIR) -> TokenStream {
+    let base = &variable.type_ident;
+    if variable.is_nullable || variable.bound_nullable {
+        quote! { Option<#base> }
+    } else {
+        quote! { #base }
+    }
+}
+
 /// The type `eval_x` returns and queries expose: the cell type nested in one
-/// `Vec` per index.
+/// `Vec` per index, inside an `Option` when the whole array can be undefined.
 fn eval_value_type(variable: &VariableIR) -> TokenStream {
     let mut ty = eval_cell_type(variable);
     for _ in 0..variable.indices.len() {
         ty = quote! { Vec<#ty> };
+    }
+    if variable.bound_nullable {
+        ty = quote! { Option<#ty> };
     }
     ty
 }
@@ -1880,12 +1963,24 @@ fn array_weighted_log_term(
     let start_ref = quote! { &#obs_local };
     let body =
         array_weighted_log_loop(0, variable, variables, consts, start_ref, bound_log_cum_ref);
-    quote! {
+    let term = quote! {
         {
             let #obs_local = self.#obs_field.clone();
             #bound_log_cum_prelude
             #body
         }
+    };
+    // An observed array that does not exist in this world rejects it, even
+    // when none of its cells are observed.
+    match array_defined_expr(variable, variables) {
+        Some(defined) => quote! {
+            if #defined {
+                #term
+            } else {
+                log_weight += f64::NEG_INFINITY;
+            }
+        },
+        None => term,
     }
 }
 
@@ -1945,7 +2040,12 @@ fn array_weighted_log_loop(
             let #idx = #zero_idx as u64;
             let _ = #idx;
             if #idx >= #bound {
-                break;
+                // Cells past the bound do not exist in this world.  Unknown
+                // ones may be missing, but an observed one rejects the world.
+                if !ferric::ObservesNothing::observes_nothing(#item) {
+                    log_weight += f64::NEG_INFINITY;
+                }
+                continue;
             }
             #inner
         }
@@ -2090,13 +2190,27 @@ fn weighted_log_prob_expr_with_scoped(
 //
 // A whole-array read of an indexed variable is undefined if any of its cells
 // is: `AllDefined` turns `Vec<Option<T>>` into `Option<Vec<T>>`.
+//
+// An array whose index bound can be undefined is undefined as a whole, so
+// both its cell reads and its whole-array reads return an `Option`.
 fn propagate_undefined(read: TokenStream, variable: &VariableIR, whole_array: bool) -> TokenStream {
-    if !variable.is_nullable {
-        read
-    } else if whole_array {
-        quote! { ferric::AllDefined::all_defined(#read)? }
+    if !whole_array {
+        if variable.is_nullable || variable.bound_nullable {
+            quote! { #read? }
+        } else {
+            read
+        }
     } else {
-        quote! { #read? }
+        let array = if variable.bound_nullable {
+            quote! { #read? }
+        } else {
+            read
+        };
+        if variable.is_nullable {
+            quote! { ferric::AllDefined::all_defined(#array)? }
+        } else {
+            array
+        }
     }
 }
 
@@ -2218,6 +2332,7 @@ fn output_is_module_item() {
                     is_queried: true,
                     is_observed: false,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 0,
                 },
             ),
@@ -2238,6 +2353,7 @@ fn output_is_module_item() {
                     is_queried: false,
                     is_observed: true,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 1,
                 },
             ),
@@ -2270,6 +2386,7 @@ fn output_with_deterministic_var_is_module_item() {
                     is_queried: true,
                     is_observed: false,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 0,
                 },
             ),
@@ -2286,6 +2403,7 @@ fn output_with_deterministic_var_is_module_item() {
                     is_queried: false,
                     is_observed: true,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 1,
                 },
             ),
@@ -2333,6 +2451,7 @@ fn output_with_indexed_deterministic_var_is_module_item() {
                 is_queried: true,
                 is_observed: false,
                 is_nullable: false,
+                bound_nullable: false,
                 order: 1,
             },
         )]),
@@ -2378,6 +2497,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                     is_queried: true,
                     is_observed: true,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 1,
                 },
             ),
@@ -2397,6 +2517,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                     is_queried: true,
                     is_observed: true,
                     is_nullable: false,
+                    bound_nullable: false,
                     order: 2,
                 },
             ),
@@ -2442,6 +2563,7 @@ fn helper_functions_cover_higher_indices_and_unknown_bounds() {
         is_queried: false,
         is_observed: false,
         is_nullable: false,
+        bound_nullable: false,
         order: 0,
     };
     assert_eq!(active_label_for(&scalar), "scalar");

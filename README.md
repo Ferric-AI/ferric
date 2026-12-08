@@ -247,8 +247,9 @@ let model = indexed_survival::Model {
 
 Observed indexed stochastic variables use nested vectors with `Option<T>` at
 the leaves. `Some(value)` is an observed value and `None` means the entry's
-value is unknown (not observed). Directly observed indexed variables must have constant-valued bounds,
-or variable bounds that are themselves observed.
+value is unknown (not observed). An observed array's index bound may be latent. Cells past the
+bound do not exist in that world: unknown ones may be missing, but an observed one rejects the
+world, so observing `x[2]` implies the bound is at least 3.
 
 An index upper bound may also be stochastic:
 
@@ -402,14 +403,18 @@ The rules:
 - An undefined variable can never be observed. A world in which an observed
   variable is undefined is rejected: rejection sampling draws again, and
   weighted and importance sampling give it a log weight of `-inf`.
+- An array is undefined as a whole when one of its index bounds is undefined.
+  Observing such an array rejects every world where it is undefined, even
+  when none of its cells are known.
 - A queried variable that can be undefined is returned as an `Option`:
-  `Option<T>` for a scalar and `Vec<Option<T>>` for an indexed variable, with
-  `None` where it is undefined. Variables that are always defined keep their
-  plain types.
-- An index bound must be defined in every world, since it sizes an array.
-- A proposer must leave a variable as `None` wherever it is undefined, and
-  must not propose cells past an index bound. Doing either panics with a
-  message naming the variable.
+  `Option<T>` for a scalar, `Vec<Option<T>>` for an array whose cells can be
+  undefined, and `Option<Vec<T>>` for an array whose bound can be undefined
+  (`Option<Vec<Option<T>>>` when both can happen). Variables that are always
+  defined keep their plain types.
+- A proposer must leave a variable as `None` wherever it is undefined
+  (including every cell of an undefined array), and must not propose cells
+  past an index bound. Doing either panics with a message naming the
+  variable.
 - A `None` inside a closure does not make a variable undefined, and a closure
   cannot read a variable that can be undefined.
 

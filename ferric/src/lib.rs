@@ -284,21 +284,46 @@ impl<T: PartialEq> MaskedEq<T> for Option<T> {
 
 impl<O, T> MaskedEq<Vec<T>> for Vec<O>
 where
-    O: MaskedEq<T>,
+    O: MaskedEq<T> + ObservesNothing,
 {
     fn masked_eq(&self, value: &Vec<T>) -> bool {
-        self.len() <= value.len()
+        // Observed cells past the sampled length do not exist in this world:
+        // unknown ones may be missing, but an observed one never matches.
+        self.iter()
+            .zip(value.iter())
+            .all(|(observed, sampled)| observed.masked_eq(sampled))
             && self
                 .iter()
-                .zip(value.iter())
-                .all(|(observed, sampled)| observed.masked_eq(sampled))
+                .skip(value.len())
+                .all(ObservesNothing::observes_nothing)
+    }
+}
+
+/// Whether an observation observes no value at all: `None`, or nested
+/// `Vec`s holding only `None`.  Generated code uses it for observed cells past
+/// an index bound, which do not exist in that world: unknown cells there may
+/// be missing, but an observed one rejects the world.
+#[doc(hidden)]
+pub trait ObservesNothing {
+    fn observes_nothing(&self) -> bool;
+}
+
+impl<T> ObservesNothing for Option<T> {
+    fn observes_nothing(&self) -> bool {
+        self.is_none()
+    }
+}
+
+impl<A: ObservesNothing> ObservesNothing for Vec<A> {
+    fn observes_nothing(&self) -> bool {
+        self.iter().all(ObservesNothing::observes_nothing)
     }
 }
 
 /// Mask-aware equality for observations of variables that can be undefined.
 ///
-/// Generated code uses this when an indexed variable's dependency can say
-/// `return None`.  The observation's `None` cells mean unknown and match
+/// Generated code uses this when an indexed variable's cells can be
+/// undefined.  The observation's `None` cells mean unknown and match
 /// anything.  An evaluated `None` means the cell is undefined in this world,
 /// and an undefined value matches no observed value: a Ferric variable never
 /// has the value `None`, so an undefined variable can never be observed.
@@ -319,14 +344,16 @@ impl<T: PartialEq> MaskedEqNullable<Option<T>> for Option<T> {
 
 impl<O, T> MaskedEqNullable<Vec<T>> for Vec<O>
 where
-    O: MaskedEqNullable<T>,
+    O: MaskedEqNullable<T> + ObservesNothing,
 {
     fn masked_eq_nullable(&self, value: &Vec<T>) -> bool {
-        self.len() <= value.len()
+        self.iter()
+            .zip(value.iter())
+            .all(|(observed, sampled)| observed.masked_eq_nullable(sampled))
             && self
                 .iter()
-                .zip(value.iter())
-                .all(|(observed, sampled)| observed.masked_eq_nullable(sampled))
+                .skip(value.len())
+                .all(ObservesNothing::observes_nothing)
     }
 }
 
@@ -524,6 +551,10 @@ mod tests {
         assert!(observed.masked_eq(&vec![true, true, false]));
         assert!(!observed.masked_eq(&vec![true, true, true]));
         assert!(!observed.masked_eq(&vec![true]));
+        // Unknown cells past the sampled length may be missing.
+        assert!(vec![Some(true), None, None].masked_eq(&vec![true]));
+        let unknown: Vec<Option<bool>> = vec![None, None];
+        assert!(unknown.masked_eq(&Vec::new()));
 
         let nested = vec![vec![Some(1), None], vec![Some(3), Some(4)]];
         assert!(nested.masked_eq(&vec![vec![1, 2], vec![3, 4]]));
@@ -542,7 +573,16 @@ mod tests {
         let observed = vec![Some(true), None];
         assert!(observed.masked_eq_nullable(&vec![Some(true), None]));
         assert!(!observed.masked_eq_nullable(&vec![None, Some(true)]));
-        assert!(!observed.masked_eq_nullable(&vec![Some(true)]));
+        assert!(vec![Some(true), None].masked_eq_nullable(&vec![Some(true)]));
+    }
+
+    #[test]
+    fn observes_nothing_needs_every_cell_unknown() {
+        let unknown: Option<u8> = None;
+        assert!(unknown.observes_nothing());
+        assert!(!Some(1).observes_nothing());
+        assert!(vec![vec![unknown], vec![]].observes_nothing());
+        assert!(!vec![vec![unknown], vec![Some(2)]].observes_nothing());
     }
 
     #[test]
