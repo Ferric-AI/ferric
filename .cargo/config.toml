@@ -1,2 +1,7 @@
 [build]
 rustdocflags = ["--html-in-header", "doc/katex.html"]
+
+[alias]
+# Runs the evaluation suite: ignored tests in ferric/tests/eval_*.rs that are
+# too slow for CI.
+eval = ["test", "--release", "-p", "ferric", "--test", "eval_*", "--", "--ignored", "--nocapture"]
