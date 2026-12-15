@@ -21,7 +21,8 @@ Ferric's `make_model!` macro declares a Bayesian model and the relationships bet
 variables. Inside the macro you:
 
 - Define random variables and their distributions using `let name : Type ~ Distribution;`.
-- Define model constants using `const name : Type;`.
+- Define model constants using `const name : Type;`, and array constants of a declared size
+  using `const name[size] : Type;`.
 - Mark variables with `observe` to condition the model on observed data.
 - Mark variables with `query` to include variables in posterior samples.
 
@@ -290,6 +291,47 @@ supports observed aggregates such as counts or summaries when the raw array
 cardinality is latent. See `examples/urn_unknown_marbles.rs` for a complete
 unknown-urn-size example.
 
+### Array constants
+
+A constant can be an array. It must declare its size, which is an earlier
+constant or an integer literal, and the type after the `:` is the type of one
+entry:
+
+```rust
+const num_classes : u64;
+const num_items : u64;
+const num_labels : u64;
+const prior[num_classes] : f64;
+const label_item[num_labels] : u64;
+
+let prevalence : Vec<f64> ~ Dirichlet::new(prior);
+let true_label[item of num_items] : usize ~ Categorical::new(prevalence);
+let label_class[l of num_labels] : usize = true_label[label_item[l]];
+```
+
+`const grid[rows, cols] : f64;` declares an array of `rows` rows with `cols`
+entries each. In the generated `Model` an array constant is a `Vec`, or a
+nested `Vec`, and creating a sampler panics unless it has exactly the declared
+number of entries. A type such as `const prior : Vec<f64>;`, which leaves the
+size out, is a compile error.
+
+### Indexing and copying
+
+Array constants and indexed variables are both indexed as `name[i]` or
+`name[i, j]`. An index may have any integer type, so it needs no `as usize` or
+`as u64` cast. Casts are still needed wherever Rust needs them outside an
+index, such as `n as f64`.
+
+A dependency never needs `.clone()` to use a constant or a random variable:
+
+- Constants are shared and never modified. `label_item[l]` reads one entry
+  without copying the array.
+- Using a whole array constant by value, as in `Dirichlet::new(prior)`, copies
+  it, because the distribution keeps its own `Vec`. To pass one to your own
+  function without a copy, have the function take a slice and write `&prior`.
+- Reading a random variable gives the dependency its own copy of the value,
+  so an extra `.clone()` only makes a second copy.
+
 ### Gelfand Rats Model
 
 The rats example in `examples/rats.rs` writes the classic Gelfand hierarchical
@@ -330,7 +372,7 @@ make_model! {
         MultivariateNormal::new(origin_3d(), wide_covariance())
     } else {
         MultivariateNormal::new(
-            aircraft_location[aircraft, time - 1].clone(),
+            aircraft_location[aircraft, time - 1],
             transition_covariance(),
         )
     };
@@ -338,7 +380,7 @@ make_model! {
         Poisson::new(1.2) max max_real_blips_per_aircraft;
     let real_blip_location[aircraft of n, blip of max_real_blips_per_aircraft, time of time_steps] : DVector<f64> ~
         MultivariateNormal::new(
-            aircraft_location[aircraft, time].clone(),
+            aircraft_location[aircraft, time],
             blip_covariance(),
         );
 

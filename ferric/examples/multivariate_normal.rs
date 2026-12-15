@@ -14,7 +14,7 @@ make_model! {
         DMatrix::from_vec(2, 2, vec![1.0, 0.6, 0.6, 1.0])
     );
     let sensor_position : DVector<f64> ~ MultivariateNormal::new(
-        latent_position.clone(),
+        latent_position,
         DMatrix::from_diagonal_element(2, 2, 0.2)
     );
 

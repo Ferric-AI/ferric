@@ -1,0 +1,5 @@
+error: the size `n` of array constant `offsets` must be an integer literal or a previously declared constant
+ --> tests/ui/semantic_err_07.rs:7:19
+  |
+7 |     const offsets[n] : f64;
+  |                   ^

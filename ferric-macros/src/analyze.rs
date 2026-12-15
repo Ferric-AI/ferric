@@ -3,11 +3,14 @@ use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use syn::{Error, Expr, Ident, Type};
 
+pub use crate::parse::ConstDim;
 use crate::parse::ModelAst;
 
 /// ConstantIR is the Intermediate Representation of a model constant.
 pub struct ConstantIR {
     pub const_ident: Ident,
+    /// The declared sizes of an array constant; empty for a plain constant.
+    pub dims: Vec<ConstDim>,
     pub type_ident: Type,
     pub order: usize,
 }
@@ -60,10 +63,38 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                 format!("duplicate declaration of constant `{}`", const_name),
             ));
         }
+        validate_const_type(&konst.const_ident, &konst.type_ident)?;
+        for dim in konst.dims.iter() {
+            let ConstDim::Const(size_ident) = dim else {
+                continue;
+            };
+            match consts.get(&size_ident.to_string()) {
+                None => {
+                    return Err(Error::new(
+                        size_ident.span(),
+                        format!(
+                            "the size `{}` of array constant `{}` must be an integer literal or a previously declared constant",
+                            size_ident, const_name
+                        ),
+                    ));
+                }
+                Some(size) if !size.dims.is_empty() => {
+                    return Err(Error::new(
+                        size_ident.span(),
+                        format!(
+                            "the size `{}` of array constant `{}` is itself an array constant",
+                            size_ident, const_name
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         consts.insert(
             const_name,
             ConstantIR {
                 const_ident: konst.const_ident,
+                dims: konst.dims,
                 type_ident: konst.type_ident,
                 order: konst.order,
             },
@@ -160,6 +191,34 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
         consts,
         variables,
     })
+}
+
+/// Every array constant declares its size, so a constant's type is the type
+/// of one entry and can never itself be a `Vec`, an array or a slice.
+fn validate_const_type(const_ident: &Ident, ty: &Type) -> Result<(), Error> {
+    let is_array = match ty {
+        Type::Paren(inner) => return validate_const_type(const_ident, &inner.elem),
+        Type::Group(inner) => return validate_const_type(const_ident, &inner.elem),
+        Type::Reference(inner) => return validate_const_type(const_ident, &inner.elem),
+        Type::Array(_) | Type::Slice(_) => true,
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident == "Vec")
+            .unwrap_or(false),
+        _ => false,
+    };
+    if is_array {
+        return Err(Error::new(
+            syn::spanned::Spanned::span(ty),
+            format!(
+                "constant `{0}` cannot have an array type: declare its size and the type of one entry, as in `const {0}[n] : f64;` (or `const {0}[n, m] : f64;` for an array of arrays)",
+                const_ident
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A Ferric variable never has the value `None`: `None` in a dependency means
@@ -389,6 +448,15 @@ fn validate_indices_and_mark_max_bounds(
         for index in variable.indices.iter() {
             let upper_name = index.upper_ident.to_string();
             if let Some(konst) = consts.get(&upper_name) {
+                if !konst.dims.is_empty() {
+                    return Err(Error::new(
+                        index.upper_ident.span(),
+                        format!(
+                            "index upper bound `{}` is an array constant; a bound must be a single number",
+                            upper_name
+                        ),
+                    ));
+                }
                 if konst.order >= variable.order {
                     return Err(Error::new(
                         index.upper_ident.span(),
@@ -504,6 +572,15 @@ fn validate_max_annotation(
     let konst = consts
         .get(&max_ident.to_string())
         .expect("checked max constant exists");
+    if !konst.dims.is_empty() {
+        return Err(Error::new(
+            max_ident.span(),
+            format!(
+                "max constant `{}` is an array constant; a maximum must be a single number",
+                max_ident
+            ),
+        ));
+    }
     if konst.order >= variable.order {
         return Err(Error::new(
             max_ident.span(),
@@ -605,6 +682,45 @@ fn test_analyze_errors() {
         )
         .is_err()
     );
+
+    // the size of an array constant must be declared before it
+    for bad in [
+        quote!(name arrays; const xs[n] : u64; const n : u64;),
+        // ...and be a constant, not a random variable
+        quote!(name arrays; let n : u64 = 3; const xs[n] : u64;),
+        // ...and be a single number
+        quote!(name arrays; const n : u64; const xs[n] : u64; const ys[xs] : u64;),
+        // an array constant cannot bound an index
+        quote!(name arrays; const xs[2] : u64; let x[i of xs] : bool ~ Bernoulli::new(0.5);),
+        // ...or a stochastic variable
+        quote!(name arrays; const xs[2] : u64; let n : u64 ~ Poisson::new(3.0) max xs;),
+    ] {
+        assert!(analyze(parse2::<ModelAst>(bad).unwrap()).is_err());
+    }
+    // a constant's type is the type of one entry, never an array
+    for bad in [
+        quote!(name arrays; const xs : Vec<u64>;),
+        quote!(name arrays; const xs : std::vec::Vec<u64>;),
+        quote!(name arrays; const xs : [u64; 3];),
+        quote!(name arrays; const xs : &'static [u64];),
+        quote!(name arrays; const xs : (Vec<u64>);),
+        quote!(name arrays; const n : u64; const xs[n] : Vec<u64>;),
+    ] {
+        let err = analyze(parse2::<ModelAst>(bad).unwrap()).err().unwrap();
+        assert!(err.to_string().contains("cannot have an array type"));
+    }
+    assert!(
+        analyze(
+            parse2::<ModelAst>(quote!(name ok; const s : String; const p : (f64, f64);)).unwrap()
+        )
+        .is_ok()
+    );
+    let ir = analyze(
+        parse2::<ModelAst>(quote!(name arrays; const n : u64; const grid[n, 2] : f64;)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ir.consts["grid"].dims.len(), 2);
+    assert!(ir.consts["n"].dims.is_empty());
 
     // undefined index bound
     assert!(

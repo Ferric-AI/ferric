@@ -1,5 +1,5 @@
 // Copyright 2022 The Ferric AI Project Developers
-use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use std::collections::HashMap;
 use syn::{Ident, Type, parse_quote};
@@ -25,6 +25,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut const_new_params = Vec::<TokenStream>::new();
     let mut const_new_inits = Vec::<TokenStream>::new();
     let mut const_model_args = Vec::<TokenStream>::new();
+    let mut const_size_checks = Vec::<TokenStream>::new();
 
     // Iterate constants and variables in declaration order, never HashMap
     // order, so generated code is the same on every build.  For variables it
@@ -38,13 +39,23 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     for konst in ordered_consts {
         let const_ident = &konst.const_ident;
         let field_ident = const_field_ident(konst);
-        let ty = &konst.type_ident;
+        let ty = value_type(&konst.type_ident, konst.dims.len());
+        if !konst.dims.is_empty() {
+            const_size_checks.push(const_size_check(konst, 0, quote! { #const_ident }));
+        }
         const_model_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_inits.push(quote! { #const_ident: self.#const_ident.clone(), });
-        const_world_fields.push(quote! { #field_ident: #ty, });
         const_new_params.push(quote! { #const_ident: #ty, });
-        const_new_inits.push(quote! { #field_ident: #const_ident, });
+        if konst.dims.is_empty() {
+            const_world_fields.push(quote! { #field_ident: #ty, });
+            const_new_inits.push(quote! { #field_ident: #const_ident, });
+        } else {
+            // Shared and never modified, so a dependency can hold on to the
+            // array while it evaluates random variables, without copying it.
+            const_world_fields.push(quote! { #field_ident: std::sync::Arc<#ty>, });
+            const_new_inits.push(quote! { #field_ident: std::sync::Arc::new(#const_ident), });
+        }
         const_model_args.push(quote! { self.#const_ident.clone(), });
     }
 
@@ -643,7 +654,9 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             }
 
             impl<R: rand::Rng> World<R> {
+                #[allow(clippy::too_many_arguments)]
                 pub fn new(rng: R, #(#const_new_params)* #(#obs_new_params)*) -> World<R> {
+                    #(#const_size_checks)*
                     World {
                         rng: rng,
                         __ferric_proposal: None,
@@ -746,6 +759,90 @@ fn cache_type(base: &Type, dims: usize) -> TokenStream {
 
 fn const_field_ident(konst: &ConstantIR) -> Ident {
     format_ident!("const_{}", konst.const_ident)
+}
+
+/// The local variable through which a dependency reads an array constant.
+fn array_handle_ident(konst: &ConstantIR) -> Ident {
+    format_ident!("__ferric_array_{}", konst.const_ident)
+}
+
+/// Statements that bind a shared handle to each array constant `tokens`
+/// read.  Reading through a local rather than through `self` leaves `self`
+/// free to evaluate random variables in the same expression, as in
+/// `xs[class]`.  Only the handle is cloned, never the array.
+fn array_handles(
+    tokens: &TokenStream,
+    consts: &HashMap<String, ConstantIR>,
+    scoped_idents: &[Ident],
+) -> TokenStream {
+    fn collect<'a>(
+        tokens: &TokenStream,
+        consts: &'a HashMap<String, ConstantIR>,
+        scoped_idents: &[Ident],
+        out: &mut Vec<&'a ConstantIR>,
+    ) {
+        for tt in tokens.clone() {
+            match &tt {
+                TokenTree::Ident(ident) if !scoped_idents.contains(ident) => {
+                    if let Some(konst) = consts.get(&ident.to_string())
+                        && !konst.dims.is_empty()
+                        && !out.iter().any(|seen| seen.const_ident == konst.const_ident)
+                    {
+                        out.push(konst);
+                    }
+                }
+                TokenTree::Group(group) => collect(&group.stream(), consts, scoped_idents, out),
+                _ => {}
+            }
+        }
+    }
+    let mut arrays = Vec::new();
+    collect(tokens, consts, scoped_idents, &mut arrays);
+    let bindings = arrays.into_iter().map(|konst| {
+        let handle = array_handle_ident(konst);
+        let field = const_field_ident(konst);
+        quote! { let #handle = std::sync::Arc::clone(&self.#field); }
+    });
+    quote! { #(#bindings)* }
+}
+
+/// Check, when a world is built, that an array constant has exactly its
+/// declared number of entries at `level` and below.  `target` is the array
+/// (or, below the top level, one of its rows).
+fn const_size_check(konst: &ConstantIR, level: usize, target: TokenStream) -> TokenStream {
+    let dim = &konst.dims[level];
+    let name = konst.const_ident.to_string();
+    let size = quote! { #dim }.to_string();
+    let rows: Vec<Ident> = (0..level)
+        .map(|l| format_ident!("__ferric_row_{}", l))
+        .collect();
+    let message = format!(
+        "array constant `{}`{} must have exactly {{}} entries (its declared size `{}`), but it has {{}}",
+        name,
+        "[{}]".repeat(level),
+        size
+    );
+    let inner = if level + 1 < konst.dims.len() {
+        let row = format_ident!("__ferric_row_{}", level);
+        let cells = format_ident!("__ferric_cells_{}", level);
+        let inner = const_size_check(konst, level + 1, quote! { #cells });
+        quote! {
+            for (#row, #cells) in #target.iter().enumerate() {
+                #inner
+            }
+        }
+    } else {
+        quote! {}
+    };
+    quote! {
+        {
+            let __ferric_expected = (#dim) as usize;
+            if #target.len() != __ferric_expected {
+                panic!(#message, #(#rows,)* __ferric_expected, #target.len());
+            }
+        }
+        #inner
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1611,6 +1708,7 @@ fn eval_methods_for(
     let base_ty = &variable.type_ident;
     let dep = &variable.dependency;
     let scoped_indices = index_idents(variable);
+    let handles = array_handles(dep, consts, &scoped_indices);
     let dep_expr = replace(quote! { #dep }, variables, consts, &scoped_indices);
     let index_params: Vec<_> = scoped_indices
         .iter()
@@ -1628,6 +1726,7 @@ fn eval_methods_for(
             quote! {
                 pub fn #eval_dist_ident(&mut self, #(#index_params),*) -> Option<Box<dyn ferric::distributions::Distribution<R, Domain=#base_ty>>> {
                     #(let _ = #scoped_indices;)*
+                    #handles
                     let dist = #dep_expr;
                     Some(Box::new(dist.unwrap()))
                 }
@@ -1636,6 +1735,7 @@ fn eval_methods_for(
             quote! {
                 pub fn #eval_dist_ident(&mut self, #(#index_params),*) -> Box<dyn ferric::distributions::Distribution<R, Domain=#base_ty>> {
                     #(let _ = #scoped_indices;)*
+                    #handles
                     let dist = #dep_expr;
                     Box::new(dist.unwrap())
                 }
@@ -1646,7 +1746,9 @@ fn eval_methods_for(
         quote! {
             fn #compute_ident(&mut self, #(#index_params),*) -> Option<#base_ty> {
                 #(let _ = #scoped_indices;)*
-                Some(#dep_expr)
+                #handles
+                let __ferric_value = #dep_expr;
+                Some(__ferric_value)
             }
         }
     } else {
@@ -1708,8 +1810,16 @@ fn eval_methods_for(
     } else if variable.is_nullable {
         let compute_ident = format_ident!("compute_{}", variable.var_ident);
         quote! { self.#compute_ident(#(#scoped_indices),*) }
-    } else {
+    } else if handles.is_empty() {
         quote! { #dep_expr }
+    } else {
+        quote! {
+            {
+                #handles
+                let __ferric_value = #dep_expr;
+                __ferric_value
+            }
+        }
     };
 
     let active_label = active_label_for(variable);
@@ -2224,8 +2334,11 @@ fn replace(
 ) -> TokenStream {
     let mut dep_it = dep_tokens.into_iter().peekable();
     let mut out = TokenStream::new();
+    let mut after_ref = false;
 
     while let Some(tt) = dep_it.next() {
+        let this_after_ref = after_ref;
+        after_ref = matches!(&tt, TokenTree::Punct(p) if p.as_char() == '&');
         let replaced = match tt {
             TokenTree::Ident(ref i) => {
                 let i_name = &i.to_string();
@@ -2257,8 +2370,46 @@ fn replace(
                         )
                     }
                 } else if let Some(konst) = consts.get(i_name) {
-                    let const_ident = const_field_ident(konst);
-                    quote! { self.#const_ident }
+                    let mut read = if konst.dims.is_empty() {
+                        let const_ident = const_field_ident(konst);
+                        quote! { self.#const_ident }
+                    } else {
+                        let handle = array_handle_ident(konst);
+                        quote! { (*#handle) }
+                    };
+                    // An array constant is indexed like a random variable:
+                    // `xs[i, j]`, with indices of any integer type.
+                    if !konst.dims.is_empty()
+                        && let Some(TokenTree::Group(group)) = dep_it.peek()
+                        && group.delimiter() == Delimiter::Bracket
+                    {
+                        let group = match dep_it.next().expect("peeked group") {
+                            TokenTree::Group(group) => group,
+                            _ => unreachable!("peeked group"),
+                        };
+                        for arg in split_on_commas(group.stream()) {
+                            let arg = replace(arg, variables, consts, scoped_idents);
+                            read = quote! { #read[(#arg) as usize] };
+                        }
+                    }
+                    // A constant is read by value, so the dependency gets its
+                    // own copy.  No copy is needed where the constant is only
+                    // borrowed: `&xs`, `xs.len()` or `xs[i]`.
+                    let borrowed = this_after_ref
+                        || match dep_it.peek() {
+                            Some(TokenTree::Punct(p)) => {
+                                p.as_char() == '.' && p.spacing() == Spacing::Alone
+                            }
+                            Some(TokenTree::Group(group)) => {
+                                group.delimiter() == Delimiter::Bracket
+                            }
+                            _ => false,
+                        };
+                    if borrowed {
+                        read
+                    } else {
+                        quote! { #read.clone() }
+                    }
                 } else {
                     TokenStream::from(tt)
                 }
@@ -2286,28 +2437,31 @@ fn indexed_call_args(
 ) -> (Vec<TokenStream>, Vec<Ident>) {
     let mut arg_lets = Vec::<TokenStream>::new();
     let mut args = Vec::<Ident>::new();
-    let mut current = TokenStream::new();
-    let mut arg_index = 0usize;
-    for tt in tokens {
-        match &tt {
-            TokenTree::Punct(p) if p.as_char() == ',' => {
-                let replaced = replace(current, variables, consts, scoped_idents);
-                let arg_ident = format_ident!("__ferric_index_arg_{}", arg_index);
-                arg_lets.push(quote! { let #arg_ident = (#replaced) as u64; });
-                args.push(arg_ident);
-                arg_index += 1;
-                current = TokenStream::new();
-            }
-            _ => current.extend(TokenStream::from(tt)),
-        }
-    }
-    if !current.is_empty() {
-        let replaced = replace(current, variables, consts, scoped_idents);
+    for (arg_index, arg) in split_on_commas(tokens).into_iter().enumerate() {
+        let replaced = replace(arg, variables, consts, scoped_idents);
         let arg_ident = format_ident!("__ferric_index_arg_{}", arg_index);
         arg_lets.push(quote! { let #arg_ident = (#replaced) as u64; });
         args.push(arg_ident);
     }
     (arg_lets, args)
+}
+
+/// Split the contents of `[...]` into its comma-separated index expressions.
+fn split_on_commas(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut parts = Vec::<TokenStream>::new();
+    let mut current = TokenStream::new();
+    for tt in tokens {
+        match &tt {
+            TokenTree::Punct(p) if p.as_char() == ',' => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.extend(TokenStream::from(tt)),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
 }
 
 #[test]
@@ -2431,6 +2585,7 @@ fn output_with_indexed_deterministic_var_is_module_item() {
             String::from("n"),
             ConstantIR {
                 const_ident: Ident::new(&String::from("n"), Span::call_site()),
+                dims: Vec::new(),
                 type_ident: parse_quote!(u64),
                 order: 0,
             },
@@ -2479,6 +2634,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
             String::from("bias"),
             ConstantIR {
                 const_ident: Ident::new(&String::from("bias"), Span::call_site()),
+                dims: Vec::new(),
                 type_ident: parse_quote!(f64),
                 order: 0,
             },

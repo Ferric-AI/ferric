@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added array constants with a declared size: `const xs[n] : f64;` is
+  supplied as a `Vec<f64>` that must have exactly `n` entries, and
+  `const grid[n, m] : f64;` as a `Vec<Vec<f64>>`. They are indexed like
+  indexed variables, `xs[i]` or `grid[i, j]`, with indices of any integer
+  type.
+- **Breaking:** a constant can no longer have a `Vec`, array or slice type.
+  Replace `const xs : Vec<f64>;` with `const xs[n] : f64;`, and `xs[i as usize]`
+  with `xs[i]`.
+- A dependency no longer needs `.clone()` to use a constant by value, as in
+  `Dirichlet::new(alpha)`. (Reading a random variable never needed one.)
 - Added undefined variables. Ending a dependency, or one of its branches, with
   `None` makes the variable undefined in that world, as in
   `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.

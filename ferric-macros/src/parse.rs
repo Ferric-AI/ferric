@@ -15,9 +15,30 @@ pub struct IndexRangeAst {
     pub upper_ident: Ident,
 }
 
+/// The declared size of one dimension of an array constant: an earlier
+/// constant or an integer literal.
+#[derive(Clone)]
+pub enum ConstDim {
+    Const(Ident),
+    Literal(syn::LitInt),
+}
+
+impl quote::ToTokens for ConstDim {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            ConstDim::Const(ident) => ident.to_tokens(tokens),
+            ConstDim::Literal(lit) => lit.to_tokens(tokens),
+        }
+    }
+}
+
 /// Constant declaration supplied when a model is instantiated.
+///
+/// `const name[n, m] : Type;` declares an array constant with exactly `n`
+/// rows of `m` entries each, supplied as a `Vec<Vec<Type>>`.
 pub struct ConstAst {
     pub const_ident: Ident,
+    pub dims: Vec<ConstDim>,
     pub type_ident: Type,
     pub order: usize,
 }
@@ -67,11 +88,17 @@ impl Parse for ModelAst {
             if input.peek(Token![const]) {
                 input.parse::<Token![const]>().expect("peek confirmed");
                 let const_ident: Ident = input.parse()?;
+                let dims = if input.peek(syn::token::Bracket) {
+                    parse_const_dims(input)?
+                } else {
+                    Vec::new()
+                };
                 input.parse::<Token![:]>()?;
                 let type_ident: Type = input.parse()?;
                 input.parse::<Token![;]>()?;
                 consts.push(ConstAst {
                     const_ident,
+                    dims,
                     type_ident,
                     order,
                 });
@@ -153,6 +180,37 @@ impl Parse for ModelAst {
             observes,
         })
     }
+}
+
+fn parse_const_dims(input: ParseStream) -> Result<Vec<ConstDim>> {
+    let content;
+    let bracket = bracketed!(content in input);
+    let mut dims = Vec::new();
+    while !content.is_empty() {
+        if content.peek(syn::LitInt) {
+            let lit: syn::LitInt = content.parse()?;
+            // Also rejects a negative size, which parses as a literal.
+            lit.base10_parse::<u64>()?;
+            dims.push(ConstDim::Literal(lit));
+        } else if content.peek(Ident) {
+            dims.push(ConstDim::Const(content.parse()?));
+        } else {
+            return Err(content.error(
+                "the size of an array constant must be an integer literal or a constant identifier",
+            ));
+        }
+        if content.is_empty() {
+            break;
+        }
+        content.parse::<Token![,]>()?;
+    }
+    if dims.is_empty() {
+        return Err(Error::new(
+            bracket.span,
+            "an array constant needs at least one size, as in `const xs[n] : f64;`",
+        ));
+    }
+    Ok(dims)
 }
 
 fn parse_indices(input: ParseStream) -> Result<Vec<IndexRangeAst>> {
@@ -298,6 +356,14 @@ fn test_parse_errors_per_token() {
     assert!(parse2::<ModelAst>(quote!(name m; const n : ;)).is_err());
     // `const n : u64` with no trailing `;`.
     assert!(parse2::<ModelAst>(quote!(name m; const n : u64)).is_err());
+
+    // An array constant needs a size.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[] : u64;)).is_err());
+    // The size is a literal or an identifier, not an expression.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[n + 1] : u64;)).is_err());
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[-1] : u64;)).is_err());
+    // Missing comma between sizes.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[n m] : u64;)).is_err());
 
     // --- let statement ---
     // `let` with no var_ident.
@@ -445,6 +511,28 @@ fn test_parse_const_and_indexed_stmt() {
     assert_eq!(model_ast.stmts[0].indices[1].index_ident, exp_col);
     assert_eq!(model_ast.stmts[0].indices[1].upper_ident, exp_m);
     assert!(model_ast.stmts[0].max_expr.is_none());
+}
+
+#[test]
+fn test_parse_array_const() {
+    use quote::quote;
+    use syn::parse2;
+
+    let model_ast = parse2::<ModelAst>(quote!(
+        name arrays;
+        const n : u64;
+        const xs[n] : f64;
+        const grid[n, 3,] : u64;
+    ))
+    .unwrap();
+
+    assert!(model_ast.consts[0].dims.is_empty());
+    assert_eq!(model_ast.consts[1].dims.len(), 1);
+    assert!(matches!(&model_ast.consts[1].dims[0], ConstDim::Const(ident) if ident == "n"));
+    assert_eq!(model_ast.consts[2].dims.len(), 2);
+    assert!(
+        matches!(&model_ast.consts[2].dims[1], ConstDim::Literal(lit) if lit.base10_digits() == "3")
+    );
 }
 
 #[test]

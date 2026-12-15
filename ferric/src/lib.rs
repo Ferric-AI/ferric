@@ -191,6 +191,48 @@
 //! `Vec<Option<T>>`; `Some(value)` observes that entry and `None` masks it as
 //! missing.
 //!
+//! # Array Constants
+//!
+//! A constant can be an array of a declared size, which is an earlier constant
+//! or an integer literal. The type after the `:` is the type of one entry:
+//!
+//! ```
+//! # use ferric::make_model;
+//! # make_model! {
+//! #     name labels;
+//! #     use ferric::distributions::Categorical;
+//! #     use ferric::distributions::Dirichlet;
+//! const num_classes : u64;
+//! const num_items : u64;
+//! const num_labels : u64;
+//! const prior[num_classes] : f64;
+//! const label_item[num_labels] : u64;
+//!
+//! let prevalence : Vec<f64> ~ Dirichlet::new(prior);
+//! let true_label[item of num_items] : usize ~ Categorical::new(prevalence);
+//! let label_class[l of num_labels] : usize = true_label[label_item[l]];
+//! #     query label_class;
+//! # }
+//! # let model = labels::Model {
+//! #     num_classes: 2,
+//! #     num_items: 2,
+//! #     num_labels: 3,
+//! #     prior: vec![1.0, 1.0],
+//! #     label_item: vec![0, 1, 0],
+//! # };
+//! # let sample = model.sample_iter().next().unwrap();
+//! # assert_eq!(sample.label_class[0], sample.label_class[2]);
+//! ```
+//!
+//! An array constant is supplied as a `Vec` (nested for `const grid[n, m]`),
+//! and creating a sampler panics unless it has exactly the declared number of
+//! entries. A constant cannot have a `Vec`, array or slice type.
+//!
+//! Indices of array constants and indexed variables may have any integer type,
+//! so they need no casts, and a dependency never needs `.clone()` to use a
+//! constant or a random variable. Indexing an array constant does not copy
+//! it; using the whole array by value, as in `Dirichlet::new(prior)`, does.
+//!
 //! # Random Lengths And `max`
 //!
 //! An indexed variable can be bounded by a stochastic integer-valued variable:
