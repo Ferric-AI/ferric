@@ -3,15 +3,17 @@ use proc_macro2::{TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use syn::{Error, Expr, Ident, Type};
 
-pub use crate::parse::ConstDim;
-use crate::parse::ModelAst;
+use crate::parse::{Bound, ModelAst};
+use crate::ranges::{check_indices, first_span, tuple_indices};
 
 /// ConstantIR is the Intermediate Representation of a model constant.
 pub struct ConstantIR {
     pub const_ident: Ident,
     /// The declared sizes of an array constant; empty for a plain constant.
-    pub dims: Vec<ConstDim>,
+    pub dims: Vec<Bound>,
     pub type_ident: Type,
+    /// The `n` of a constant declared as `0..n`.
+    pub range: Option<Bound>,
     pub order: usize,
 }
 
@@ -27,6 +29,8 @@ pub struct VariableIR {
     pub var_ident: Ident,
     pub indices: Vec<IndexRangeIR>,
     pub type_ident: Type,
+    /// The `n` of a variable declared as `0..n`.
+    pub range: Option<Bound>,
     pub dependency: TokenStream,
     pub max_expr: Option<Expr>,
     pub max_const_ident: Option<Ident>,
@@ -51,6 +55,16 @@ pub struct ModelIR {
     pub use_exprs: Vec<Expr>,
     pub consts: HashMap<String, ConstantIR>,
     pub variables: HashMap<String, VariableIR>,
+    pub size_requirements: Vec<SizeRequirement>,
+}
+
+/// A constant that must be at least `min`, because the dependency of
+/// `variable` uses a literal to index a dimension of `array` of that size.
+pub struct SizeRequirement {
+    pub const_ident: Ident,
+    pub min: u64,
+    pub array: String,
+    pub variable: String,
 }
 
 pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
@@ -65,30 +79,10 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
         }
         validate_const_type(&konst.const_ident, &konst.type_ident)?;
         for dim in konst.dims.iter() {
-            let ConstDim::Const(size_ident) = dim else {
-                continue;
-            };
-            match consts.get(&size_ident.to_string()) {
-                None => {
-                    return Err(Error::new(
-                        size_ident.span(),
-                        format!(
-                            "the size `{}` of array constant `{}` must be an integer literal or a previously declared constant",
-                            size_ident, const_name
-                        ),
-                    ));
-                }
-                Some(size) if !size.dims.is_empty() => {
-                    return Err(Error::new(
-                        size_ident.span(),
-                        format!(
-                            "the size `{}` of array constant `{}` is itself an array constant",
-                            size_ident, const_name
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
+            validate_const_bound(dim, &consts, &format!("the size of `{}`", const_name))?;
+        }
+        if let Some(range) = &konst.range {
+            validate_const_bound(range, &consts, &format!("the range of `{}`", const_name))?;
         }
         consts.insert(
             const_name,
@@ -96,11 +90,17 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                 const_ident: konst.const_ident,
                 dims: konst.dims,
                 type_ident: konst.type_ident,
+                range: konst.range,
                 order: konst.order,
             },
         );
     }
 
+    let names: HashSet<String> = ast
+        .stmts
+        .iter()
+        .map(|stmt| stmt.var_ident.to_string())
+        .collect();
     let mut variables = HashMap::<String, VariableIR>::new();
     // analyze all the statements
     for stmt in ast.stmts.into_iter() {
@@ -112,7 +112,16 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                 format!("duplicate declaration of variable `{}`", var_name),
             ));
         }
-        reject_return(&stmt.dependency)?;
+        // Make `x[i, j]` an ordinary Rust expression before parsing it.
+        let dependency = tuple_indices(stmt.dependency, &|ident| {
+            let name = ident.to_string();
+            !stmt.indices.iter().any(|index| index.index_ident == *ident)
+                && (names.contains(&name)
+                    || consts
+                        .get(&name)
+                        .is_some_and(|konst| !konst.dims.is_empty()))
+        });
+        reject_return(&dependency)?;
         let variable = VariableIR {
             var_ident: stmt.var_ident,
             indices: stmt
@@ -123,10 +132,11 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
                     upper_ident: idx.upper_ident,
                 })
                 .collect(),
-            dependency: rewrite_tail_none(stmt.dependency),
+            dependency: rewrite_tail_none(dependency),
             max_expr: stmt.max_expr,
             max_const_ident: stmt.max_const_ident,
             type_ident: stmt.type_ident,
+            range: stmt.range,
             is_stochastic: stmt.is_stochastic,
             is_queried: false,
             is_observed: false,
@@ -183,6 +193,8 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
 
     validate_indices_and_mark_max_bounds(&mut variables, &consts)?;
     validate_no_option_types(&variables)?;
+    validate_variable_ranges(&variables, &consts)?;
+    let size_requirements = check_indices(&variables, &consts)?;
     mark_nullable_variables(&mut variables);
 
     Ok(ModelIR {
@@ -190,7 +202,81 @@ pub fn analyze(ast: ModelAst) -> Result<ModelIR, Error> {
         use_exprs: ast.use_exprs,
         consts,
         variables,
+        size_requirements,
     })
+}
+
+/// The size or range of a constant is fixed when the model is built, so it is
+/// a literal or an earlier constant.  `what` names it in errors.
+fn validate_const_bound(
+    bound: &Bound,
+    consts: &HashMap<String, ConstantIR>,
+    what: &str,
+) -> Result<(), Error> {
+    let Bound::Name(ident) = bound else {
+        return Ok(());
+    };
+    match consts.get(&ident.to_string()) {
+        None => Err(Error::new(
+            ident.span(),
+            format!(
+                "{what} is `{ident}`, which must be an integer literal or a previously declared constant"
+            ),
+        )),
+        Some(konst) if !konst.dims.is_empty() => Err(Error::new(
+            ident.span(),
+            format!("{what} is `{ident}`, which is an array constant; it must be a single number"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The range `0..n` of a random variable follows the same rules as an index
+/// `i of n`, so that the variable can index arrays of size `n`.
+fn validate_variable_ranges(
+    variables: &HashMap<String, VariableIR>,
+    consts: &HashMap<String, ConstantIR>,
+) -> Result<(), Error> {
+    for variable in variables.values() {
+        let Some(range) = &variable.range else {
+            continue;
+        };
+        let name = &variable.var_ident;
+        if variable.max_expr.is_some() {
+            return Err(Error::new(
+                name.span(),
+                format!(
+                    "`{name}` cannot have both a range type and `max ...`. A range type promises that the distribution never goes past it; to truncate a distribution, use `u64` with `max ...`"
+                ),
+            ));
+        }
+        let Bound::Name(upper) = range else {
+            continue;
+        };
+        let what = format!("the range of `{name}`");
+        if let Some(bound) = variables.get(&upper.to_string()) {
+            let message = if bound.order >= variable.order {
+                format!("{what} is `{upper}`, which must be declared before it")
+            } else if !bound.indices.is_empty() {
+                format!("{what} is `{upper}`, which is an array; it must be a single number")
+            } else if variable.is_observed {
+                format!(
+                    "{what} is the random variable `{upper}`, but `{name}` is observed. The range of an observed variable must be a constant or a literal, so that its observed values can be checked"
+                )
+            } else {
+                continue;
+            };
+            return Err(Error::new(upper.span(), message));
+        }
+        validate_const_bound(range, consts, &what)?;
+        if consts[&upper.to_string()].order >= variable.order {
+            return Err(Error::new(
+                upper.span(),
+                format!("{what} is `{upper}`, which must be declared before it"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every array constant declares its size, so a constant's type is the type
@@ -211,7 +297,7 @@ fn validate_const_type(const_ident: &Ident, ty: &Type) -> Result<(), Error> {
     };
     if is_array {
         return Err(Error::new(
-            syn::spanned::Spanned::span(ty),
+            first_span(ty),
             format!(
                 "constant `{0}` cannot have an array type: declare its size and the type of one entry, as in `const {0}[n] : f64;` (or `const {0}[n, m] : f64;` for an array of arrays)",
                 const_ident
@@ -396,6 +482,12 @@ fn mark_nullable_variables(variables: &mut HashMap<String, VariableIR>) {
             .collect();
         let mut refs = HashSet::new();
         referenced_variables(&variable.dependency, variables, &scoped, &mut refs);
+        // A value is checked against its range, so the range is read too.
+        if let Some(Bound::Name(upper)) = &variable.range
+            && variables.contains_key(&upper.to_string())
+        {
+            refs.insert(upper.to_string());
+        }
         reads.insert(name.clone(), refs);
         bounds.insert(
             name.clone(),
@@ -721,6 +813,61 @@ fn test_analyze_errors() {
     .unwrap();
     assert_eq!(ir.consts["grid"].dims.len(), 2);
     assert!(ir.consts["n"].dims.is_empty());
+
+    // range types
+    for (bad, expected) in [
+        (
+            quote!(name r; const x : 0..n; const n : u64;),
+            "previously declared constant",
+        ),
+        (
+            quote!(name r; let n : u64 = 1; const x : 0..n;),
+            "previously declared constant",
+        ),
+        (
+            quote!(name r; const xs[2] : u64; const x : 0..xs;),
+            "is an array constant",
+        ),
+        (
+            quote!(name r; let x : 0..n = 0; const n : u64;),
+            "must be declared before it",
+        ),
+        (
+            quote!(name r; let x : 0..n = 0; let n : u64 = 1;),
+            "must be declared before it",
+        ),
+        (
+            quote!(name r; let x : 0..nowhere = 0;),
+            "previously declared constant",
+        ),
+        (
+            quote!(name r; const n : u64; let a[i of n] : u64 = 1; let x : 0..a = 0;),
+            "is an array",
+        ),
+        (
+            quote!(name r; let x : 0..9 ~ Poisson::new(1.0) max 8;),
+            "both a range type and `max",
+        ),
+        (
+            quote!(name r; let n : u64 = 1; let x : 0..n ~ D::new(); observe x;),
+            "is observed",
+        ),
+    ] {
+        let err = analyze(parse2::<ModelAst>(bad).unwrap()).err().unwrap();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    // A variable whose range can be undefined can be undefined.
+    let ir = analyze(
+        parse2::<ModelAst>(quote!(
+            name r;
+            const flag : bool;
+            let n : u64 = if flag { None } else { 3 };
+            let x : 0..n = 0;
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(ir.variables["x"].is_nullable);
 
     // undefined index bound
     assert!(

@@ -12,6 +12,16 @@ All notable changes to this project will be documented in this file.
 - **Breaking:** a constant can no longer have a `Vec`, array or slice type.
   Replace `const xs : Vec<f64>;` with `const xs[n] : f64;`, and `xs[i as usize]`
   with `xs[i]`.
+- Added range types: a constant or variable declared as `x : 0..n` holds a
+  `u64` less than `n`. Values outside the range panic, for constants and
+  observations when a sampler is created.
+- **Breaking:** every index into an array constant or an indexed variable must
+  be known at compile time to be in range, so a variable used as an index needs
+  a range type. For example, `let draw : i64 ~ ...` becomes
+  `let draw : 0..n ~ ...` if it is used as `true_blue[draw]`.
+- Fixed two dependencies that did not compile: one that ends in `None` on one
+  branch and uses several indices (`x[i, j]`) on another, and a block that ends
+  in an expression starting with an indexed variable (`{ x[i] + 1 }`).
 - A dependency no longer needs `.clone()` to use a constant by value, as in
   `Dirichlet::new(alpha)`. (Reading a random variable never needed one.)
 - Added undefined variables. Ending a dependency, or one of its branches, with

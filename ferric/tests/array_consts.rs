@@ -22,14 +22,14 @@ make_model! {
     const num_items : u64;
     const num_labels : u64;
     const prevalence_prior[num_classes] : f64;
-    const label_item[num_labels] : u64;
-    const label_annotator[num_labels] : u64;
+    const label_item[num_labels] : 0..num_items;
+    const label_annotator[num_labels] : 0..num_annotators;
 
     let prevalence : Vec<f64> ~ Dirichlet::new(prevalence_prior);
     let confusion[annotator of num_annotators, true_class of num_classes] : Vec<f64> ~
         Dirichlet::new(confusion_prior(num_classes, true_class));
-    let true_label[item of num_items] : usize ~ Categorical::new(prevalence);
-    let label[l of num_labels] : usize ~ Categorical::new(
+    let true_label[item of num_items] : 0..num_classes ~ Categorical::new(prevalence);
+    let label[l of num_labels] : 0..num_classes ~ Categorical::new(
         confusion[label_annotator[l], true_label[label_item[l]]]
     );
 
@@ -67,7 +67,7 @@ fn dawid_skene_reads_array_constants() {
         let weight = ws.log_weight.exp();
         total += weight;
         for (item, agree) in agree.iter_mut().enumerate() {
-            if ws.sample.true_label[item] == item {
+            if ws.sample.true_label[item] == item as u64 {
                 *agree += weight;
             }
         }
@@ -109,7 +109,7 @@ make_model! {
     // ...and only borrowed by `&`, method calls and indexing.
     let alpha_total : f64 = total(&alpha) + alpha.len() as f64 + alpha[0];
     // Indices may have any integer type, and index every dimension or a prefix.
-    let cell[row of rows, col of rows] : f64 = offsets[row, col as u8] + offsets[row][0];
+    let cell[row of rows, col of rows] : f64 = offsets[row, col as usize % 2] + offsets[row][0];
     let row_total[row of rows] : f64 = total(&offsets[row]) + offsets[row].len() as f64;
     let last_row : Vec<f64> = offsets[rows - 1];
     let everything : Vec<Vec<f64>> = offsets;
@@ -187,7 +187,7 @@ make_model! {
     const grid[k, k] : f64;
 
     let theta : Vec<f64> ~ Dirichlet::new(alpha);
-    let class : usize ~ Categorical::new(theta);
+    let class : 0..k ~ Categorical::new(theta);
     let offset : f64 = alpha[class];
     let cell : f64 = grid[class, class];
     let row_sum : f64 = grid[class].iter().sum::<f64>();
@@ -221,7 +221,7 @@ fn array_constants_mix_with_random_variables() {
         grid: grid.clone(),
     };
     for sample in model.sample_iter().take(50) {
-        let class = sample.class;
+        let class = sample.class as usize;
         assert_eq!(sample.offset, alpha[class]);
         assert_eq!(sample.cell, grid[class][class]);
         assert_eq!(sample.row_sum, grid[class].iter().sum::<f64>());

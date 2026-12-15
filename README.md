@@ -23,6 +23,8 @@ variables. Inside the macro you:
 - Define random variables and their distributions using `let name : Type ~ Distribution;`.
 - Define model constants using `const name : Type;`, and array constants of a declared size
   using `const name[size] : Type;`.
+- Give whole numbers a range with `0..n` in place of a type, which lets them index arrays of
+  size `n`.
 - Mark variables with `observe` to condition the model on observed data.
 - Mark variables with `query` to include variables in posterior samples.
 
@@ -215,14 +217,14 @@ make_model! {
         Bernoulli::new(0.0)
     };
     let age[person of n] : u64 = {
-        let mut age = t;
+        let mut last = t;
         for time in 0..t {
             if !alive[person, time] {
-                age = time;
+                last = time;
                 break;
             }
         }
-        age
+        last
     };
 
     observe age;
@@ -302,11 +304,11 @@ const num_classes : u64;
 const num_items : u64;
 const num_labels : u64;
 const prior[num_classes] : f64;
-const label_item[num_labels] : u64;
+const label_item[num_labels] : 0..num_items;
 
 let prevalence : Vec<f64> ~ Dirichlet::new(prior);
-let true_label[item of num_items] : usize ~ Categorical::new(prevalence);
-let label_class[l of num_labels] : usize = true_label[label_item[l]];
+let true_label[item of num_items] : 0..num_classes ~ Categorical::new(prevalence);
+let label_class[l of num_labels] : 0..num_classes = true_label[label_item[l]];
 ```
 
 `const grid[rows, cols] : f64;` declares an array of `rows` rows with `cols`
@@ -315,12 +317,58 @@ nested `Vec`, and creating a sampler panics unless it has exactly the declared
 number of entries. A type such as `const prior : Vec<f64>;`, which leaves the
 size out, is a compile error.
 
-### Indexing and copying
+### Ranges and index checking
 
-Array constants and indexed variables are both indexed as `name[i]` or
-`name[i, j]`. An index may have any integer type, so it needs no `as usize` or
-`as u64` cast. Casts are still needed wherever Rust needs them outside an
-index, such as `n as f64`.
+A constant or random variable declared with the range `0..n` in place of a type
+holds a `u64` that is less than `n`:
+
+```rust
+const label_item[num_labels] : 0..num_items;
+let true_label[item of num_items] : 0..num_classes ~ Categorical::new(prevalence);
+```
+
+Ferric uses ranges to check, when the model is compiled, that every index into
+an array constant or an indexed variable is in range.
+`true_label[label_item[l]]` compiles because `true_label` has `num_items`
+entries and every `label_item` is in `0..num_items`. It would not compile if
+`label_item` were declared as `u64` or as `0..num_labels`. Sizes are compared by
+name, so two constants that happen to be equal are still different sizes.
+
+An index of an array of size `n` can be:
+
+- an index `i of n`, or `i` in a loop or closure over `0..n`;
+- a constant or variable declared as `0..n`, or an entry of such an array;
+- `i - k` where `i` is one of these, `n - 1` (or `n` minus another positive
+  literal), or `k % n`;
+- a literal, if the size is a literal or a constant. The size must be large
+  enough, which is checked when a sampler is created;
+- a local variable set to any of these with `let`, if it is not `mut`.
+
+If `n` is a random variable with `max m`, then anything in `0..n` is also in
+`0..m`. To use any other expression as an index, give it a name and a range,
+as in `let next : 0..n = ...;`.
+
+The values themselves are checked when the program runs. Creating a sampler
+panics if a constant or an observed value is outside its range, and sampling
+panics if a distribution, a dependency or a proposal produces such a value.
+`i - k` still has to be at least zero, as in any Rust code that subtracts
+unsigned numbers.
+
+Some rules for ranges:
+
+- A range starts at `0` and excludes its upper bound.
+- The upper bound of a constant is a literal or an earlier constant. That of a
+  random variable can also be an earlier random variable, as in
+  `let draw : 0..n ~ ...;`, unless the variable is observed.
+- The distribution can be over any integer type, such as `Categorical`
+  (`usize`) or `DiscreteUniform` (`i64`). The variable's value is a `u64`.
+- A range does not truncate the distribution. For that, use `u64` and `max`.
+
+An index that is in range needs no `as usize` or `as u64` cast. Indexing a local
+`Vec`, or the value of a variable as in `(theta)[0]`, is ordinary Rust and is not
+checked by Ferric.
+
+### Copying
 
 A dependency never needs `.clone()` to use a constant or a random variable:
 
@@ -418,7 +466,7 @@ make_model! {
 
     let n : u64 ~ Poisson::new(2.0) max max_marbles;
     let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
-    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let draw[d of draws] : 0..n ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
     let observed_blue[d of draws] : bool ~ Bernoulli::new(if true_blue[draw[d]] { 0.9 } else { 0.1 });
 
     observe observed_blue;

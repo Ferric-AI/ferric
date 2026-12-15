@@ -1,0 +1,5 @@
+error: an index of `true_label` must be in `0..num_items`, but this index is in `0..num_annotators`. Declare the index with the range `0..num_items`, or store it in a variable that is
+  --> tests/ui/semantic_err_09.rs:13:52
+   |
+13 |     let label[l of num_labels] : 0..2 = true_label[label_item[l]];
+   |                                                    ^^^^^^^^^^

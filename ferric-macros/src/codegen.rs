@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use syn::{Ident, Type, parse_quote};
 
 use crate::analyze::{ConstantIR, ModelIR, VariableIR};
+use crate::parse::Bound;
+use crate::ranges::has_comma;
 
 pub fn codegen(ir: ModelIR) -> TokenStream {
     let model_ident = ir.model_ident;
@@ -25,7 +27,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut const_new_params = Vec::<TokenStream>::new();
     let mut const_new_inits = Vec::<TokenStream>::new();
     let mut const_model_args = Vec::<TokenStream>::new();
-    let mut const_size_checks = Vec::<TokenStream>::new();
+    let mut new_checks = Vec::<TokenStream>::new();
 
     // Iterate constants and variables in declaration order, never HashMap
     // order, so generated code is the same on every build.  For variables it
@@ -41,14 +43,23 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         let field_ident = const_field_ident(konst);
         let ty = value_type(&konst.type_ident, konst.dims.len());
         if !konst.dims.is_empty() {
-            const_size_checks.push(const_size_check(konst, 0, quote! { #const_ident }));
+            new_checks.push(const_size_check(konst, 0, quote! { #const_ident }));
+        }
+        if let Some(range) = &konst.range {
+            new_checks.push(given_values_check(
+                const_ident,
+                konst.dims.len(),
+                false,
+                range,
+            ));
         }
         const_model_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_inits.push(quote! { #const_ident: self.#const_ident.clone(), });
         const_new_params.push(quote! { #const_ident: #ty, });
         if konst.dims.is_empty() {
-            const_world_fields.push(quote! { #field_ident: #ty, });
+            // A constant may be used only as a size or a range.
+            const_world_fields.push(quote! { #[allow(dead_code)] #field_ident: #ty, });
             const_new_inits.push(quote! { #field_ident: #const_ident, });
         } else {
             // Shared and never modified, so a dependency can hold on to the
@@ -57,6 +68,24 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             const_new_inits.push(quote! { #field_ident: std::sync::Arc::new(#const_ident), });
         }
         const_model_args.push(quote! { self.#const_ident.clone(), });
+    }
+
+    for requirement in &ir.size_requirements {
+        let size = &requirement.const_ident;
+        let min = requirement.min;
+        let message = format!(
+            "the dependency of `{}` uses the index {} of `{}`, so `{}` must be at least {}, but it is {{}}",
+            requirement.variable,
+            min - 1,
+            requirement.array,
+            size,
+            min
+        );
+        new_checks.push(quote! {
+            if (#size as u64) < #min {
+                panic!(#message, #size);
+            }
+        });
     }
 
     let mut var_fields = Vec::<TokenStream>::new();
@@ -155,6 +184,10 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             let obs_field = format_ident!("obs_{}", &variable.var_ident);
             if variable.is_stochastic {
                 observed_value_methods.push(observed_value_method(variable));
+            }
+            if let Some(range) = &variable.range {
+                let dims = variable.indices.len();
+                new_checks.push(given_values_check(obs_ident, dims, dims > 0, range));
             }
             let obs_type = observed_type(&variable.type_ident, variable.indices.len());
             obs_model_fields.push(quote! { pub #obs_ident: #obs_type, });
@@ -653,10 +686,11 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 }
             }
 
+            #[allow(unused_parens)]
             impl<R: rand::Rng> World<R> {
                 #[allow(clippy::too_many_arguments)]
                 pub fn new(rng: R, #(#const_new_params)* #(#obs_new_params)*) -> World<R> {
-                    #(#const_size_checks)*
+                    #(#new_checks)*
                     World {
                         rng: rng,
                         __ferric_proposal: None,
@@ -804,6 +838,66 @@ fn array_handles(
         quote! { let #handle = std::sync::Arc::clone(&self.#field); }
     });
     quote! { #(#bindings)* }
+}
+
+/// Check, when a world is built, that every value given for a constant or an
+/// observed variable is in its declared range.  `optional` says whether the
+/// values are `Option`s.
+fn given_values_check(ident: &Ident, dims: usize, optional: bool, range: &Bound) -> TokenStream {
+    let levels: Vec<Ident> = (0..dims)
+        .map(|level| format_ident!("__ferric_index_{}", level))
+        .collect();
+    let range_text = quote! { #range }.to_string();
+    let message = format!(
+        "`{}`{} is {{}}, which is outside its declared range `0..{}` (0..{{}} here)",
+        ident,
+        "[{}]".repeat(dims),
+        range_text
+    );
+    let pattern = if optional {
+        quote! { Some(__ferric_value) }
+    } else {
+        quote! { __ferric_value }
+    };
+    let mut check = quote! {
+        if *__ferric_value >= (#range) as u64 {
+            panic!(#message, #(#levels,)* __ferric_value, (#range) as u64);
+        }
+    };
+    if optional {
+        check = quote! { if let #pattern = __ferric_values { #check } };
+    } else {
+        check = quote! { let #pattern = __ferric_values; #check };
+    }
+    for level in levels.iter().rev() {
+        check = quote! {
+            for (#level, __ferric_values) in __ferric_values.iter().enumerate() {
+                #check
+            }
+        };
+    }
+    quote! {
+        {
+            let __ferric_values = &#ident;
+            #check
+        }
+    }
+}
+
+/// Wrap `value`, the new value of a variable declared with a range type, in
+/// a check that it is in range.  `upper` is the value of the range's bound.
+fn checked_value(variable: &VariableIR, value: TokenStream, upper: TokenStream) -> TokenStream {
+    let (name, range) = range_labels(variable);
+    quote! { ferric::check_range(#value, (#upper) as u64, #name, #range) }
+}
+
+/// The variable's name and the bound of its range, for messages.
+fn range_labels(variable: &VariableIR) -> (String, String) {
+    let range = &variable.range;
+    (
+        variable.var_ident.to_string(),
+        quote! { #range }.to_string(),
+    )
 }
 
 /// Check, when a world is built, that an array constant has exactly its
@@ -1714,6 +1808,25 @@ fn eval_methods_for(
         .iter()
         .map(|ident| quote! { #ident: u64 })
         .collect();
+    // The distribution or value of a variable declared with a range type is
+    // checked against the range.
+    let range_upper = variable
+        .range
+        .as_ref()
+        .map(|range| replace(quote! { #range }, variables, consts, &[]));
+    let dist_expr = match &range_upper {
+        Some(upper) => {
+            let (name, range) = range_labels(variable);
+            quote! { ferric::InRange::new(dist.unwrap(), (#upper) as u64, #name, #range) }
+        }
+        None => quote! { dist.unwrap() },
+    };
+    let dep_expr = match &range_upper {
+        Some(upper) if !variable.is_stochastic => {
+            checked_value(variable, quote! { #dep_expr }, upper.clone())
+        }
+        _ => dep_expr,
+    };
 
     // A helper method holds the dependency so that, for a variable that can
     // be undefined, an early `return None` (from a `None` the dependency ends
@@ -1728,7 +1841,7 @@ fn eval_methods_for(
                     #(let _ = #scoped_indices;)*
                     #handles
                     let dist = #dep_expr;
-                    Some(Box::new(dist.unwrap()))
+                    Some(Box::new(#dist_expr))
                 }
             }
         } else {
@@ -1737,7 +1850,7 @@ fn eval_methods_for(
                     #(let _ = #scoped_indices;)*
                     #handles
                     let dist = #dep_expr;
-                    Box::new(dist.unwrap())
+                    Box::new(#dist_expr)
                 }
             }
         }
@@ -1783,13 +1896,24 @@ fn eval_methods_for(
         } else {
             proposed_value_ident(variable)
         };
+        // Observed values were checked when the world was built.
+        let pinned_value = match &variable.range {
+            Some(range) if !variable.is_observed => {
+                let upper = match range {
+                    Bound::Name(upper) => bound_expr(upper, variables, consts),
+                    Bound::Literal(upper) => quote! { #upper },
+                };
+                checked_value(variable, quote! { value }, upper)
+            }
+            _ => quote! { value },
+        };
         if variable.is_nullable {
             quote! {
                 {
                     let __ferric_pinned = self.#pinned_ident(#(#scoped_indices),*);
                     match self.#eval_dist_ident(#(#scoped_indices),*) {
                         Some(dist) => Some(match __ferric_pinned {
-                            Some(value) => value,
+                            Some(value) => #pinned_value,
                             None => { #sample_expr }
                         }),
                         None => None,
@@ -1799,7 +1923,7 @@ fn eval_methods_for(
         } else {
             quote! {
                 match self.#pinned_ident(#(#scoped_indices),*) {
-                    Some(value) => value,
+                    Some(value) => #pinned_value,
                     None => {
                         let dist = self.#eval_dist_ident(#(#scoped_indices),*);
                         #sample_expr
@@ -2355,10 +2479,12 @@ fn replace(
                         let var_ident = Ident::new(&format!("eval_at_{}", i_name), i.span());
                         let (arg_lets, args) =
                             indexed_call_args(group.stream(), variables, consts, scoped_idents);
-                        let read = quote! {{
+                        // In parentheses, so that `x[i] + 1` can start a
+                        // statement.
+                        let read = quote! {({
                             #(#arg_lets)*
                             self.#var_ident(#(#args),*)
-                        }};
+                        })};
                         propagate_undefined(read, &variables[i_name], false)
                     } else {
                         let var_ident = Ident::new(&format!("eval_{}", i_name), i.span());
@@ -2447,7 +2573,15 @@ fn indexed_call_args(
 }
 
 /// Split the contents of `[...]` into its comma-separated index expressions.
+/// Analysis rewrites several indices as a tuple, `[(i, j)]`.
 fn split_on_commas(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut only = tokens.clone().into_iter();
+    if let (Some(TokenTree::Group(group)), None) = (only.next(), only.next())
+        && group.delimiter() == Delimiter::Parenthesis
+        && has_comma(&group.stream())
+    {
+        return split_on_commas(group.stream());
+    }
     let mut parts = Vec::<TokenStream>::new();
     let mut current = TokenStream::new();
     for tt in tokens {
@@ -2472,6 +2606,7 @@ fn output_is_module_item() {
         model_ident: Ident::new(&String::from("grass"), Span::call_site()),
         use_exprs: vec![parse_quote!(ferric::distributions::Bernoulli)],
         consts: HashMap::new(),
+        size_requirements: Vec::new(),
         variables: HashMap::from([
             (
                 String::from("rain"),
@@ -2479,6 +2614,7 @@ fn output_is_module_item() {
                     var_ident: Ident::new(&String::from("rain"), Span::call_site()),
                     indices: Vec::new(),
                     type_ident: parse_quote!(bool),
+                    range: None,
                     dependency: parse_quote!(Bernoulli::new(0.2)),
                     max_expr: None,
                     max_const_ident: None,
@@ -2496,6 +2632,7 @@ fn output_is_module_item() {
                     var_ident: Ident::new(&String::from("sprinkler"), Span::call_site()),
                     indices: Vec::new(),
                     type_ident: parse_quote!(bool),
+                    range: None,
                     dependency: parse_quote!(if rain {
                         Bernoulli::new(0.01)
                     } else {
@@ -2526,6 +2663,7 @@ fn output_with_deterministic_var_is_module_item() {
         model_ident: Ident::new(&String::from("det"), Span::call_site()),
         use_exprs: vec![parse_quote!(ferric::distributions::Bernoulli)],
         consts: HashMap::new(),
+        size_requirements: Vec::new(),
         variables: HashMap::from([
             (
                 String::from("x"),
@@ -2533,6 +2671,7 @@ fn output_with_deterministic_var_is_module_item() {
                     var_ident: Ident::new(&String::from("x"), Span::call_site()),
                     indices: Vec::new(),
                     type_ident: parse_quote!(bool),
+                    range: None,
                     dependency: parse_quote!(Bernoulli::new(0.5)),
                     max_expr: None,
                     max_const_ident: None,
@@ -2550,6 +2689,7 @@ fn output_with_deterministic_var_is_module_item() {
                     var_ident: Ident::new(&String::from("two_x"), Span::call_site()),
                     indices: Vec::new(),
                     type_ident: parse_quote!(u8),
+                    range: None,
                     dependency: parse_quote!(2u8 * x as u8),
                     max_expr: None,
                     max_const_ident: None,
@@ -2587,9 +2727,11 @@ fn output_with_indexed_deterministic_var_is_module_item() {
                 const_ident: Ident::new(&String::from("n"), Span::call_site()),
                 dims: Vec::new(),
                 type_ident: parse_quote!(u64),
+                range: None,
                 order: 0,
             },
         )]),
+        size_requirements: Vec::new(),
         variables: HashMap::from([(
             String::from("x"),
             VariableIR {
@@ -2599,6 +2741,7 @@ fn output_with_indexed_deterministic_var_is_module_item() {
                     upper_ident: Ident::new(&String::from("n"), Span::call_site()),
                 }],
                 type_ident: parse_quote!(u64),
+                range: None,
                 dependency: parse_quote!(row),
                 max_expr: None,
                 max_const_ident: None,
@@ -2636,9 +2779,11 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                 const_ident: Ident::new(&String::from("bias"), Span::call_site()),
                 dims: Vec::new(),
                 type_ident: parse_quote!(f64),
+                range: None,
                 order: 0,
             },
         )]),
+        size_requirements: Vec::new(),
         variables: HashMap::from([
             (
                 String::from("n"),
@@ -2646,6 +2791,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                     var_ident: n_ident.clone(),
                     indices: Vec::new(),
                     type_ident: parse_quote!(u64),
+                    range: None,
                     dependency: parse_quote!(Poisson::new(4.0)),
                     max_expr: Some(parse_quote!(5)),
                     max_const_ident: None,
@@ -2666,6 +2812,7 @@ fn output_with_indexed_stochastic_observation_and_max_is_module_item() {
                         upper_ident: n_ident,
                     }],
                     type_ident: parse_quote!(u64),
+                    range: None,
                     dependency: parse_quote!(Poisson::new(bias)),
                     max_expr: Some(parse_quote!(5)),
                     max_const_ident: None,
@@ -2712,6 +2859,7 @@ fn helper_functions_cover_higher_indices_and_unknown_bounds() {
         var_ident: Ident::new("scalar", Span::call_site()),
         indices: Vec::new(),
         type_ident: parse_quote!(bool),
+        range: None,
         dependency: parse_quote!(true),
         max_expr: None,
         max_const_ident: None,
