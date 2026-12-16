@@ -238,7 +238,7 @@
 //! A constant or random variable declared as `x : 0..n` holds a `u64` that is
 //! less than `n`. For a constant, `n` is an earlier constant or an integer
 //! literal; for a random variable that is not observed it may also be an
-//! earlier random variable.
+//! earlier random variable. A named `n` must be declared `u64` (or `0..m`).
 //!
 //! Every index into an array constant or indexed variable must be known, when
 //! the model is compiled, to be in range. Above, `true_label[label_item[l]]`

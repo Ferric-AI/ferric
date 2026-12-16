@@ -1,0 +1,5 @@
+error: the range of `draw` is `n`, which must be declared `u64`, but it is declared `i64`
+ --> tests/ui/semantic_err_11.rs:9:19
+  |
+9 |     let draw : 0..n ~ Categorical::new(vec![0.5, 0.5]);
+  |                   ^

@@ -35,10 +35,21 @@ pub struct DiscreteUniform {
 impl DiscreteUniform {
     /// Construct a discrete uniform distribution on $\{a, \ldots, b\}$.
     ///
+    /// The bounds may be any integer type, so a `u64` count `n` can be passed
+    /// as `DiscreteUniform::new(0, n - 1)`.  Samples are always `i64`.
+    ///
     /// # Errors
     ///
-    /// Returns `Err` if `a > b`.
-    pub fn new(a: i64, b: i64) -> Result<DiscreteUniform, String> {
+    /// Returns `Err` if `a > b`, or if a bound does not fit in an `i64`.
+    pub fn new<T>(a: T, b: T) -> Result<DiscreteUniform, String>
+    where
+        T: TryInto<i64> + std::fmt::Display + Copy,
+    {
+        let to_i64 = |x: T| {
+            x.try_into()
+                .map_err(|_| format!("DiscreteUniform: bound `{}` does not fit in an i64", x))
+        };
+        let (a, b) = (to_i64(a)?, to_i64(b)?);
         if a > b {
             Err(format!(
                 "DiscreteUniform: lower bound `{}` must be ≤ upper bound `{}`",
@@ -153,5 +164,15 @@ mod tests {
     #[test]
     fn discrete_uniform_invalid() {
         assert!(DiscreteUniform::new(5, 3).is_err());
+        assert!(DiscreteUniform::new(0, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn unsigned_bounds() {
+        let n: u64 = 4;
+        let dist = DiscreteUniform::new(0, n - 1).unwrap();
+        let log_prob = |x| <DiscreteUniform as Distribution<ThreadRng>>::log_prob(&dist, &x);
+        assert_eq!(log_prob(3), -(4.0f64).ln());
+        assert_eq!(log_prob(4), f64::NEG_INFINITY);
     }
 }

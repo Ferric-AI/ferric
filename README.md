@@ -320,7 +320,8 @@ size out, is a compile error.
 ### Ranges and index checking
 
 A constant or random variable declared with the range `0..n` in place of a type
-holds a `u64` that is less than `n`:
+holds a `u64` that is less than `n`. A named `n`, like the size of an array
+constant, must be declared `u64` (or itself have a range):
 
 ```rust
 const label_item[num_labels] : 0..num_items;
@@ -466,7 +467,7 @@ make_model! {
 
     let n : u64 ~ Poisson::new(2.0) max max_marbles;
     let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
-    let draw[d of draws] : 0..n ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let draw[d of draws] : 0..n ~ if n == 0 { None } else { DiscreteUniform::new(0, n - 1) };
     let observed_blue[d of draws] : bool ~ Bernoulli::new(if true_blue[draw[d]] { 0.9 } else { 0.1 });
 
     observe observed_blue;

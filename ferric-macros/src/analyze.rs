@@ -227,7 +227,25 @@ fn validate_const_bound(
             ident.span(),
             format!("{what} is `{ident}`, which is an array constant; it must be a single number"),
         )),
-        Some(_) => Ok(()),
+        Some(konst) => require_u64(ident, &konst.type_ident, what),
+    }
+}
+
+/// A size or range bound counts things, so the constant or variable it names
+/// must be declared `u64` (or `0..m`, whose values are `u64`).
+fn require_u64(ident: &Ident, ty: &Type, what: &str) -> Result<(), Error> {
+    let is_u64 =
+        matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident("u64"));
+    if is_u64 {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ident.span(),
+            format!(
+                "{what} is `{ident}`, which must be declared `u64`, but it is declared `{}`",
+                quote::quote!(#ty)
+            ),
+        ))
     }
 }
 
@@ -259,6 +277,8 @@ fn validate_variable_ranges(
                 format!("{what} is `{upper}`, which must be declared before it")
             } else if !bound.indices.is_empty() {
                 format!("{what} is `{upper}`, which is an array; it must be a single number")
+            } else if let Err(err) = require_u64(upper, &bound.type_ident, &what) {
+                return Err(err);
             } else if variable.is_observed {
                 format!(
                     "{what} is the random variable `{upper}`, but `{name}` is observed. The range of an observed variable must be a constant or a literal, so that its observed values can be checked"
@@ -1135,7 +1155,7 @@ fn test_analyze_undefined_variables() {
             use ferric::distributions::DiscreteUniform;
             use ferric::distributions::Poisson;
             let n : u64 ~ Poisson::new(2.0) max 4;
-            let draw : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+            let draw : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n - 1) };
             let colour : bool ~ Bernoulli::new(if draw > 0 { 0.9 } else { 0.1 });
             let nested : i64 = match n { 0 => None, 1 => { None }, _ => if n > 2 { None } else { (2) } };
             let plain : u64 = n + 1;

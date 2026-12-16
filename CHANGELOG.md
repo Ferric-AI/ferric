@@ -14,7 +14,12 @@ All notable changes to this project will be documented in this file.
   with `xs[i]`.
 - Added range types: a constant or variable declared as `x : 0..n` holds a
   `u64` less than `n`. Values outside the range panic, for constants and
-  observations when a sampler is created.
+  observations when a sampler is created. The `n` of a range, and the size of
+  an array constant, must be a literal or a constant or variable declared `u64`
+  (or itself `0..m`).
+- `DiscreteUniform::new` accepts bounds of any integer type, so a `u64` count
+  `n` can be passed as `DiscreteUniform::new(0, n - 1)` without a cast. Samples
+  are still `i64`.
 - **Breaking:** every index into an array constant or an indexed variable must
   be known at compile time to be in range, so a variable used as an index needs
   a range type. For example, `let draw : i64 ~ ...` becomes
@@ -26,7 +31,7 @@ All notable changes to this project will be documented in this file.
   `Dirichlet::new(alpha)`. (Reading a random variable never needed one.)
 - Added undefined variables. Ending a dependency, or one of its branches, with
   `None` makes the variable undefined in that world, as in
-  `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.
+  `if n == 0 { None } else { DiscreteUniform::new(0, n - 1) }`.
   Anything that reads an undefined variable is undefined too, a world in
   which an observed variable is undefined is rejected, and queries of
   variables that can be undefined return `Option<T>` (or `Vec<Option<T>>`).
