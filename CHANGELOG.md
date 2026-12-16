@@ -4,11 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Added a Dawid-Skene annotator model example, with three importance sampling
-  proposers, two simple count-based ones and one built from a run of
-  Dawid-Skene EM, checked against the exact posterior. The evaluation suite
-  scores them, likelihood weighting, majority vote and EM on 100 simulated data sets by the probability given to each
-  item's true class, with effective sample size and runtime.
+- Added a Dawid-Skene annotator model example, with an importance sampling
+  proposer built from a run of Dawid-Skene EM. It is checked against the
+  exact posterior and the exact probability of the labels, and the evaluation
+  suite compares it with likelihood weighting, Dawid-Skene EM and majority
+  vote on 100 simulated data sets.
 - Added an evaluation suite for runs too slow for CI: ignored tests in
   `ferric/tests/eval_*.rs`, run with `cargo eval`.
 - Added array constants with a declared size: `const xs[n] : f64;` is

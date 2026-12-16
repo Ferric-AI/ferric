@@ -41,19 +41,9 @@
 // - Likelihood weighting draws every latent variable from its prior and
 //   weights by the probability of all the labels.  Its effective sample size
 //   (ESS) collapses as the number of labels grows.
-// - Importance sampling with PseudoCountProposer, the simplest proposal: each
-//   item's true class is drawn independently with probabilities proportional
-//   to the prevalence prior's pseudo-counts plus the item's votes, then
-//   prevalence and each confusion row are drawn from Dirichlets with the
-//   prior's pseudo-counts plus the counts implied by the proposed classes.
-// - Importance sampling with CountProposer: every variable is drawn from
-//   counts of the observed votes, independently of the other proposed
-//   values.  Each item's class is drawn as above.  Prevalence is drawn from
-//   Dirichlet(prior + each item's vote share), and each annotator's
-//   confusion row for class c from Dirichlet(prior row + the vote shares for
-//   c of the items that annotator labelled, counted at the label given).
-// - Importance sampling with DawidSkeneProposer, the EM sweep.  new() runs the Dawid-Skene
-//   EM algorithm once on the observed labels, giving each item a soft
+// - Importance sampling with DawidSkeneProposer, the EM sweep.  new() runs
+//   the Dawid-Skene EM algorithm once on the observed labels, giving each
+//   item a soft
 //   assignment over its true class.  propose() then visits the items in order
 //   and draws each true_label from its collapsed conditional, with prevalence
 //   and confusion integrated out, given the classes already proposed for
@@ -70,12 +60,16 @@
 // rule), so a higher score means a closer posterior.  The samplers' estimate
 // of P(true_label[item] = c | labels) averages, over the weighted samples,
 // the exact conditional of the item's class given that sample's prevalence
-// and confusion, which is never zero.  Majority vote, with every annotator
-// taken to be right with the prior's expected correctness, and the
-// Dawid-Skene EM posterior are the baselines.
+// and confusion, which is never zero.  Each method's accuracy, the share of
+// items whose most probable class is the true one, is reported too.  Majority
+// vote, with every annotator taken to be right with the prior's expected
+// correctness, and the Dawid-Skene EM posterior are the baselines.
 //
 // A small run also enumerates every assignment of true labels to get the
-// exact posterior, and checks every sampler against it.
+// exact posterior and the exact probability of the labels, p(labels), and
+// checks both samplers against them.  The average importance weight is an
+// unbiased estimate of p(labels) only if the proposal's log probability is
+// right, so comparing the two checks the proposal itself.
 //
 //   cargo run --release -p ferric --example dawid_skene
 
@@ -129,15 +123,15 @@ make_model! {
     const num_annotators : u64;
     const num_items : u64;
     const num_labels : u64;
-    const label_item : Vec<u64>;
-    const label_annotator : Vec<u64>;
+    const label_item[num_labels] : 0..num_items;
+    const label_annotator[num_labels] : 0..num_annotators;
 
     let prevalence : Vec<f64> ~ Dirichlet::new(prevalence_prior(num_classes));
     let confusion[annotator of num_annotators, true_class of num_classes] : Vec<f64> ~
         Dirichlet::new(confusion_prior(num_classes, expected_correctness, concentration, true_class));
-    let true_label[item of num_items] : usize ~ Categorical::new(prevalence.clone());
-    let label[l of num_labels] : usize ~ Categorical::new(
-        confusion[label_annotator[l as usize], true_label[label_item[l as usize]] as u64].clone()
+    let true_label[item of num_items] : 0..num_classes ~ Categorical::new(prevalence);
+    let label[l of num_labels] : 0..num_classes ~ Categorical::new(
+        confusion[label_annotator[l], true_label[label_item[l]]]
     );
 
     observe label;
@@ -201,7 +195,7 @@ impl Dataset {
             num_labels: self.label.len() as u64,
             label_item: self.label_item.clone(),
             label_annotator: self.label_annotator.clone(),
-            label: self.label.iter().map(|&label| Some(label)).collect(),
+            label: self.label.iter().map(|&label| Some(label as u64)).collect(),
         }
     }
 
@@ -304,9 +298,12 @@ fn softmax(log_probs: Vec<f64>) -> Vec<f64> {
 /// Runs the Dawid-Skene EM algorithm and returns, for each item, the
 /// posterior over its true class at the final parameter estimate.
 ///
-/// The algorithm starts from majority votes with add-one smoothing.  The M
-/// step uses the posterior mean of the Dirichlet priors given the expected
-/// counts, so no probability is ever exactly zero.
+/// The algorithm starts from majority votes with add-one smoothing.  The E
+/// step is Dawid and Skene's.  Their M step sets each probability to its
+/// expected count divided by the row total (maximum likelihood), which is zero
+/// for any label an annotator never gave.  Here the M step adds the prior's
+/// pseudo-counts to the expected counts before dividing, so no probability is
+/// ever zero and the model's priors are respected.
 pub fn dawid_skene_em(
     hyper: Hyperparameters,
     num_annotators: usize,
@@ -535,203 +532,10 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
             .into_iter()
             .map(|rows| rows.into_iter().map(Some).collect())
             .collect();
-        proposal.true_label = true_label.into_iter().map(Some).collect();
-        proposal
-    }
-}
-
-/// Importance sampling proposal that draws each item's true class
-/// independently from a fixed categorical, then draws prevalence and every
-/// confusion row from Dirichlets whose pseudo-counts are the prior plus the
-/// counts implied by the proposed true classes.  Those Dirichlets are the
-/// exact conditionals, as in [`DawidSkeneProposer`], so the weight is
-/// p(true_label, labels) / q(true_label).
-struct IndependentClassProposer {
-    hyper: Hyperparameters,
-    num_annotators: usize,
-    labels_by_item: Vec<Vec<(usize, usize)>>,
-    /// Proposal distribution of each item's true class.
-    item_dists: Vec<Categorical>,
-}
-
-impl IndependentClassProposer {
-    /// Builds the proposer, with `item_probs(hyper, labels_by_item)` giving
-    /// each item's class probabilities.
-    fn new(
-        data: &dawid_skene::ObservedData,
-        item_probs: impl Fn(Hyperparameters, usize, &[Vec<(usize, usize)>]) -> Vec<Vec<f64>>,
-    ) -> Self {
-        let hyper = Hyperparameters {
-            num_classes: data.num_classes as usize,
-            expected_correctness: data.expected_correctness,
-            concentration: data.concentration,
-        };
-        let num_annotators = data.num_annotators as usize;
-        let labels_by_item = labels_by_item(data.num_items as usize, &observed_triples(data));
-        let item_dists = item_probs(hyper, num_annotators, &labels_by_item)
+        proposal.true_label = true_label
             .into_iter()
-            .map(|probs| Categorical::new(probs).unwrap())
+            .map(|class| Some(class as u64))
             .collect();
-        Self {
-            hyper,
-            num_annotators,
-            labels_by_item,
-            item_dists,
-        }
-    }
-
-    fn propose(&self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
-        let mut log_prob = 0.0;
-        let true_label: Vec<usize> = self
-            .item_dists
-            .iter()
-            .map(|dist| {
-                let class = dist.sample(rng);
-                log_prob += <Categorical as Distribution<ThreadRng>>::log_prob(dist, &class);
-                class
-            })
-            .collect();
-        let (prevalence, confusion, parameter_log_prob) = sample_parameters(
-            rng,
-            self.hyper,
-            self.num_annotators,
-            &true_label,
-            &self.labels_by_item,
-        );
-        log_prob += parameter_log_prob;
-        let mut proposal = dawid_skene::Proposal::new(log_prob);
-        proposal.prevalence = Some(prevalence);
-        proposal.confusion = confusion
-            .into_iter()
-            .map(|rows| rows.into_iter().map(Some).collect())
-            .collect();
-        proposal.true_label = true_label.into_iter().map(Some).collect();
-        proposal
-    }
-}
-
-/// Each item's vote counts plus the prevalence prior's pseudo-counts,
-/// normalized.
-fn vote_count_probs(
-    hyper: Hyperparameters,
-    _num_annotators: usize,
-    labels_by_item: &[Vec<(usize, usize)>],
-) -> Vec<Vec<f64>> {
-    labels_by_item
-        .iter()
-        .map(|item_labels| {
-            let mut counts = prevalence_prior(hyper.num_classes as u64);
-            for &(_, label) in item_labels {
-                counts[label] += 1.0;
-            }
-            normalize(counts)
-        })
-        .collect()
-}
-
-/// Simple importance sampling proposal from vote counts: each item's true
-/// class is drawn independently with probabilities proportional to the
-/// prevalence prior's pseudo-counts plus the item's votes, one count for
-/// every label of that class.
-pub struct PseudoCountProposer(IndependentClassProposer);
-
-impl dawid_skene::Proposer<ThreadRng> for PseudoCountProposer {
-    fn new(data: &dawid_skene::ObservedData) -> Self {
-        Self(IndependentClassProposer::new(data, vote_count_probs))
-    }
-
-    fn propose(&mut self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
-        self.0.propose(rng)
-    }
-}
-
-/// Importance sampling proposal that draws every variable from Dirichlets
-/// whose pseudo-counts are the prior plus counts taken from the observed
-/// votes, independently of each other:
-/// - Each item's vote share `s_i(c) = (1/K + votes for c on item i) /
-///   (1 + votes on item i)` is its soft class assignment, and its true class
-///   is drawn from it, which is the same as drawing a class probability
-///   vector from Dirichlet(1/K + votes) and then a class from that vector.
-/// - Prevalence ~ Dirichlet(1/K + sum over items of s_i(c)): each item adds
-///   one soft count, split over the classes by its vote share.
-/// - Confusion row (annotator j, class c) ~ Dirichlet(prior row + counts),
-///   where label l's count is the sum of s_i(c) over the labels l that j gave
-///   to items i.
-///
-/// None of these depend on the other proposed values, so the proposal density
-/// is the product of the item, prevalence and confusion row densities.
-pub struct CountProposer {
-    item_dists: Vec<Categorical>,
-    prevalence_dist: Dirichlet,
-    confusion_dists: Vec<Vec<Dirichlet>>,
-}
-
-impl dawid_skene::Proposer<ThreadRng> for CountProposer {
-    fn new(data: &dawid_skene::ObservedData) -> Self {
-        let hyper = Hyperparameters {
-            num_classes: data.num_classes as usize,
-            expected_correctness: data.expected_correctness,
-            concentration: data.concentration,
-        };
-        let num_annotators = data.num_annotators as usize;
-        let labels_by_item = labels_by_item(data.num_items as usize, &observed_triples(data));
-        let shares = vote_count_probs(hyper, num_annotators, &labels_by_item);
-        let mut counts = Counts::prior(hyper, num_annotators);
-        for (weights, item_labels) in shares.iter().zip(&labels_by_item) {
-            counts.add_item(weights, item_labels, 1.0);
-        }
-        Self {
-            item_dists: shares
-                .into_iter()
-                .map(|probs| Categorical::new(probs).unwrap())
-                .collect(),
-            prevalence_dist: Dirichlet::new(counts.prevalence).unwrap(),
-            confusion_dists: counts
-                .confusion
-                .into_iter()
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|row| Dirichlet::new(row).unwrap())
-                        .collect()
-                })
-                .collect(),
-        }
-    }
-
-    fn propose(&mut self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
-        let mut log_prob = 0.0;
-        let true_label: Vec<usize> = self
-            .item_dists
-            .iter()
-            .map(|dist| {
-                let class = dist.sample(rng);
-                log_prob += <Categorical as Distribution<ThreadRng>>::log_prob(dist, &class);
-                class
-            })
-            .collect();
-        let prevalence = self.prevalence_dist.sample(rng);
-        log_prob +=
-            <Dirichlet as Distribution<ThreadRng>>::log_prob(&self.prevalence_dist, &prevalence);
-        let confusion: Vec<Vec<Vec<f64>>> = self
-            .confusion_dists
-            .iter()
-            .map(|rows| {
-                rows.iter()
-                    .map(|dist| {
-                        let row = dist.sample(rng);
-                        log_prob += <Dirichlet as Distribution<ThreadRng>>::log_prob(dist, &row);
-                        row
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut proposal = dawid_skene::Proposal::new(log_prob);
-        proposal.prevalence = Some(prevalence);
-        proposal.confusion = confusion
-            .into_iter()
-            .map(|rows| rows.into_iter().map(Some).collect())
-            .collect();
-        proposal.true_label = true_label.into_iter().map(Some).collect();
         proposal
     }
 }
@@ -746,7 +550,7 @@ fn observed_triples(data: &dawid_skene::ObservedData) -> Vec<(usize, usize, usiz
                 (
                     data.label_item[l] as usize,
                     data.label_annotator[l] as usize,
-                    label,
+                    label as usize,
                 )
             })
         })
@@ -779,16 +583,16 @@ pub fn item_class_probs(
 pub struct Run {
     /// Log importance weight of each sample.
     pub log_weights: Vec<f64>,
-    /// `true_label_probs[sample][item]` is the probability of the item's true
-    /// class given that sample's prevalence and confusion.
-    pub true_label_probs: Vec<Vec<f64>>,
+    /// `class_probs[sample][item][class]` is P(true_label[item] = class)
+    /// given that sample's prevalence and confusion.
+    pub class_probs: Vec<Vec<Vec<f64>>>,
     pub seconds: f64,
 }
 
 impl Run {
-    /// Estimate of P(true_label[item] = its true class | labels) for every
-    /// item, from the first `n` samples.
-    pub fn probs_at(&self, n: usize) -> Vec<f64> {
+    /// Estimate of P(true_label[item] = class | labels) for every item and
+    /// class, from the first `n` samples.
+    pub fn probs_at(&self, n: usize) -> Vec<Vec<f64>> {
         let n = n.min(self.log_weights.len());
         let log_weights = &self.log_weights[..n];
         let max = log_weights
@@ -797,17 +601,18 @@ impl Run {
             .fold(f64::NEG_INFINITY, f64::max);
         let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max).exp()).collect();
         let total: f64 = weights.iter().sum();
-        let num_items = self.true_label_probs.first().map_or(0, Vec::len);
-        (0..num_items)
-            .map(|item| {
-                weights
-                    .iter()
-                    .zip(&self.true_label_probs[..n])
-                    .map(|(w, probs)| w * probs[item])
-                    .sum::<f64>()
-                    / total
-            })
-            .collect()
+        let mut estimate = self.class_probs[0]
+            .iter()
+            .map(|probs| vec![0.0; probs.len()])
+            .collect::<Vec<_>>();
+        for (w, sample) in weights.iter().zip(&self.class_probs[..n]) {
+            for (item_estimate, probs) in estimate.iter_mut().zip(sample) {
+                for (e, p) in item_estimate.iter_mut().zip(probs) {
+                    *e += w * p / total;
+                }
+            }
+        }
+        estimate
     }
 
     pub fn ess(&self) -> f64 {
@@ -822,22 +627,19 @@ fn run_from(
 ) -> Run {
     let by_item = labels_by_item(dataset.num_items, &dataset.triples());
     let mut log_weights = Vec::new();
-    let mut true_label_probs = Vec::new();
+    let mut class_probs = Vec::new();
     for (prevalence, confusion, log_weight) in samples {
         log_weights.push(log_weight);
-        true_label_probs.push(
+        class_probs.push(
             by_item
                 .iter()
-                .zip(&dataset.true_label)
-                .map(|(item_labels, &truth)| {
-                    item_class_probs(item_labels, &prevalence, &confusion)[truth]
-                })
+                .map(|item_labels| item_class_probs(item_labels, &prevalence, &confusion))
                 .collect(),
         );
     }
     Run {
         log_weights,
-        true_label_probs,
+        class_probs,
         seconds: started.elapsed().as_secs_f64(),
     }
 }
@@ -874,30 +676,30 @@ pub fn run_importance_sampling<P: dawid_skene::Proposer<ThreadRng>>(
 /// label that matches the class, and to the rest spread evenly over the other
 /// classes for each label that doesn't.  The most probable class is the
 /// majority vote.
-pub fn majority_vote_probs(dataset: &Dataset) -> Vec<f64> {
+pub fn majority_vote_probs(dataset: &Dataset) -> Vec<Vec<f64>> {
     let hyper = dataset.hyper;
     let k = hyper.num_classes;
     let log_right = hyper.expected_correctness.ln();
     let log_wrong = ((1.0 - hyper.expected_correctness) / (k - 1) as f64).ln();
     labels_by_item(dataset.num_items, &dataset.triples())
         .iter()
-        .zip(&dataset.true_label)
-        .map(|(item_labels, &truth)| {
-            let log_probs = (0..k)
-                .map(|class| {
-                    item_labels
-                        .iter()
-                        .map(|&(_, label)| if label == class { log_right } else { log_wrong })
-                        .sum()
-                })
-                .collect();
-            softmax(log_probs)[truth]
+        .map(|item_labels| {
+            softmax(
+                (0..k)
+                    .map(|class| {
+                        item_labels
+                            .iter()
+                            .map(|&(_, label)| if label == class { log_right } else { log_wrong })
+                            .sum()
+                    })
+                    .collect(),
+            )
         })
         .collect()
 }
 
-/// The Dawid-Skene EM posterior probability of each item's true class.
-pub fn em_probs(dataset: &Dataset) -> Vec<f64> {
+/// The Dawid-Skene EM posterior over each item's true class.
+pub fn em_probs(dataset: &Dataset) -> Vec<Vec<f64>> {
     dawid_skene_em(
         dataset.hyper,
         dataset.num_annotators,
@@ -905,15 +707,42 @@ pub fn em_probs(dataset: &Dataset) -> Vec<f64> {
         &dataset.triples(),
         50,
     )
-    .iter()
-    .zip(&dataset.true_label)
-    .map(|(probs, &truth)| probs[truth])
-    .collect()
 }
 
-/// Mean over items of the log probability given to the true class.
-pub fn mean_log_prob(probs: &[f64]) -> f64 {
-    probs.iter().map(|p| p.ln()).sum::<f64>() / probs.len() as f64
+/// How well one method's class probabilities fit the true classes,
+/// averaged over items.
+#[derive(Clone, Copy)]
+pub struct Score {
+    /// Mean log probability of the true class.
+    pub log_score: f64,
+    /// Mean probability of the true class.
+    pub prob: f64,
+    /// Share of items whose most probable class is the true class (ties
+    /// count as wrong).
+    pub accuracy: f64,
+}
+
+impl Score {
+    pub fn new(class_probs: &[Vec<f64>], true_label: &[usize]) -> Self {
+        let n = true_label.len() as f64;
+        let mut score = Score {
+            log_score: 0.0,
+            prob: 0.0,
+            accuracy: 0.0,
+        };
+        for (probs, &truth) in class_probs.iter().zip(true_label) {
+            score.log_score += probs[truth].ln() / n;
+            score.prob += probs[truth] / n;
+            if probs
+                .iter()
+                .enumerate()
+                .all(|(class, &p)| class == truth || p < probs[truth])
+            {
+                score.accuracy += 1.0 / n;
+            }
+        }
+        score
+    }
 }
 
 fn mean(xs: &[f64]) -> f64 {
@@ -956,10 +785,31 @@ impl Posterior {
     }
 }
 
+/// What a sampler's weighted samples say about the posterior and about
+/// p(labels).
+pub struct SamplerCheck {
+    pub posterior: Posterior,
+    pub ess: f64,
+    /// Log of the average importance weight.  The average weight is an
+    /// unbiased estimate of p(labels) when the proposal's log probability
+    /// is right.
+    pub log_mean_weight: f64,
+    /// Standard error of the average weight, relative to the average.
+    pub relative_se: f64,
+}
+
+impl SamplerCheck {
+    /// The average importance weight divided by the exact p(labels), which
+    /// should be 1 within a few `relative_se`.
+    pub fn weight_ratio(&self, exact_log_evidence: f64) -> f64 {
+        (self.log_mean_weight - exact_log_evidence).exp()
+    }
+}
+
 fn summarize(
     num_classes: usize,
-    samples: impl Iterator<Item = (Vec<usize>, Vec<f64>, f64)>,
-) -> (Posterior, f64) {
+    samples: impl Iterator<Item = (Vec<u64>, Vec<f64>, f64)>,
+) -> SamplerCheck {
     let mut labels = Vec::new();
     let mut prevalences = Vec::new();
     let mut log_weights = Vec::new();
@@ -975,7 +825,7 @@ fn summarize(
                 .map(|class| {
                     let indicator: Vec<f64> = labels
                         .iter()
-                        .map(|z| if z[item] == class { 1.0 } else { 0.0 })
+                        .map(|z| if z[item] as usize == class { 1.0 } else { 0.0 })
                         .collect();
                     ferric::weighted_mean(&indicator, &log_weights)
                 })
@@ -988,17 +838,29 @@ fn summarize(
             ferric::weighted_mean(&values, &log_weights)
         })
         .collect();
-    (
-        Posterior {
+    let n = log_weights.len() as f64;
+    let max = log_weights
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let log_mean_weight =
+        max + (log_weights.iter().map(|lw| (lw - max).exp()).sum::<f64>() / n).ln();
+    let ess = ferric::effective_sample_size(&log_weights);
+    // The weights' variance over their squared mean is n / ESS - 1.
+    let relative_se = ((n / ess - 1.0).max(0.0) / n).sqrt();
+    SamplerCheck {
+        posterior: Posterior {
             item_probs,
             prevalence,
         },
-        ferric::effective_sample_size(&log_weights),
-    )
+        ess,
+        log_mean_weight,
+        relative_se,
+    }
 }
 
-/// Posterior summaries and ESS from likelihood weighting.
-pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> (Posterior, f64) {
+/// Posterior summaries, ESS and average weight from likelihood weighting.
+pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> SamplerCheck {
     let samples = dataset
         .model()
         .weighted_sample_iter()
@@ -1007,11 +869,12 @@ pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> 
     summarize(dataset.hyper.num_classes, samples)
 }
 
-/// Posterior summaries and ESS from importance sampling with proposer `P`.
+/// Posterior summaries, ESS and average weight from importance sampling with
+/// proposer `P`.
 pub fn importance_sampling_posterior<P: dawid_skene::Proposer<ThreadRng>>(
     dataset: &Dataset,
     num_samples: usize,
-) -> (Posterior, f64) {
+) -> SamplerCheck {
     let samples = dataset
         .model()
         .importance_sampler::<P>()
@@ -1030,12 +893,20 @@ fn log_dirichlet_multinomial(alpha: &[f64], counts: &[f64]) -> f64 {
     result
 }
 
-/// Exact posterior by enumerating all K^I assignments of true labels.
+/// The exact posterior and the exact log p(labels).
+pub struct Exact {
+    pub posterior: Posterior,
+    pub log_evidence: f64,
+}
+
+/// Exact posterior and p(labels) by enumerating all K^I assignments of true
+/// labels.
 ///
 /// With prevalence and the confusion rows integrated out, p(true_label,
 /// labels) is a product of Dirichlet-multinomial terms, and
-/// E[prevalence | true_label] is the Dirichlet posterior mean.
-pub fn exact_posterior(dataset: &Dataset) -> Posterior {
+/// E[prevalence | true_label] is the Dirichlet posterior mean.  p(labels) is
+/// the sum of p(true_label, labels) over the assignments.
+pub fn exact_posterior(dataset: &Dataset) -> Exact {
     let hyper = dataset.hyper;
     let k = hyper.num_classes;
     let n = dataset.num_items;
@@ -1052,21 +923,21 @@ pub fn exact_posterior(dataset: &Dataset) -> Posterior {
     let mut samples = Vec::with_capacity(total as usize);
     for index in 0..total {
         let mut rest = index;
-        let z: Vec<usize> = (0..n)
+        let z: Vec<u64> = (0..n)
             .map(|_| {
-                let class = (rest % k as u64) as usize;
+                let class = rest % k as u64;
                 rest /= k as u64;
                 class
             })
             .collect();
         let mut class_counts = vec![0.0; k];
         for &class in &z {
-            class_counts[class] += 1.0;
+            class_counts[class as usize] += 1.0;
         }
         let mut log_joint = log_dirichlet_multinomial(&prevalence_prior, &class_counts);
         let mut confusion_counts = vec![vec![vec![0.0; k]; k]; dataset.num_annotators];
         for &(item, annotator, label) in &triples {
-            confusion_counts[annotator][z[item]][label] += 1.0;
+            confusion_counts[annotator][z[item] as usize][label] += 1.0;
         }
         for rows in &confusion_counts {
             for (class, counts) in rows.iter().enumerate() {
@@ -1080,7 +951,13 @@ pub fn exact_posterior(dataset: &Dataset) -> Posterior {
             .collect();
         samples.push((z, posterior_mean, log_joint));
     }
-    summarize(k, samples.into_iter()).0
+    // Every assignment has weight p(true_label, labels), so the average
+    // weight times the number of assignments is p(labels).
+    let summary = summarize(k, samples.into_iter());
+    Exact {
+        posterior: summary.posterior,
+        log_evidence: summary.log_mean_weight + (total as f64).ln(),
+    }
 }
 
 /// Sample counts at which the samplers are scored.
@@ -1089,13 +966,11 @@ pub const CHECKPOINTS: [usize; 7] = [10, 30, 100, 300, 1_000, 3_000, 10_000];
 /// Scores of one method on every simulated data set.
 pub struct MethodScores {
     pub name: &'static str,
-    /// `log_score[seed][checkpoint]`: mean log probability of the true
-    /// classes.  Baselines have one checkpoint.
-    pub log_score: Vec<Vec<f64>>,
-    /// `prob[seed][checkpoint]`: mean probability of the true classes.
-    pub prob: Vec<Vec<f64>>,
-    /// ESS and seconds per data set (samplers only).
+    /// `scores[seed][checkpoint]`.  Baselines have one checkpoint.
+    pub scores: Vec<Vec<Score>>,
+    /// ESS per data set (samplers only).
     pub ess: Vec<f64>,
+    /// Seconds per data set.
     pub seconds: Vec<f64>,
 }
 
@@ -1103,55 +978,59 @@ impl MethodScores {
     fn new(name: &'static str) -> Self {
         Self {
             name,
-            log_score: Vec::new(),
-            prob: Vec::new(),
+            scores: Vec::new(),
             ess: Vec::new(),
             seconds: Vec::new(),
         }
     }
 
-    fn add_probs(&mut self, probs_per_checkpoint: Vec<Vec<f64>>) {
-        self.log_score.push(
-            probs_per_checkpoint
+    fn add_run(&mut self, run: &Run, checkpoints: &[usize], true_label: &[usize]) {
+        self.scores.push(
+            checkpoints
                 .iter()
-                .map(|p| mean_log_prob(p))
+                .map(|&n| Score::new(&run.probs_at(n), true_label))
                 .collect(),
         );
-        self.prob
-            .push(probs_per_checkpoint.iter().map(|p| mean(p)).collect());
-    }
-
-    fn add_run(&mut self, run: &Run, checkpoints: &[usize]) {
-        self.add_probs(checkpoints.iter().map(|&n| run.probs_at(n)).collect());
         self.ess.push(run.ess());
         self.seconds.push(run.seconds);
     }
 
-    /// Mean and standard error over data sets of the log score at
-    /// checkpoint `index`.
-    pub fn log_score_at(&self, index: usize) -> (f64, f64) {
-        let values: Vec<f64> = self.log_score.iter().map(|s| s[index]).collect();
+    fn add_baseline(&mut self, probs: &[Vec<f64>], true_label: &[usize], started: Instant) {
+        self.seconds.push(started.elapsed().as_secs_f64());
+        self.scores.push(vec![Score::new(probs, true_label)]);
+    }
+
+    /// The index of the last checkpoint: the scores with every sample.
+    pub fn last(&self) -> usize {
+        self.scores[0].len() - 1
+    }
+
+    /// Mean and standard error over data sets of `stat` at checkpoint
+    /// `index`.
+    pub fn stat_at(&self, index: usize, stat: impl Fn(&Score) -> f64) -> (f64, f64) {
+        let values: Vec<f64> = self.scores.iter().map(|s| stat(&s[index])).collect();
         mean_and_se(&values)
     }
 
-    pub fn prob_at(&self, index: usize) -> (f64, f64) {
-        let values: Vec<f64> = self.prob.iter().map(|s| s[index]).collect();
-        mean_and_se(&values)
+    pub fn log_score_at(&self, index: usize) -> (f64, f64) {
+        self.stat_at(index, |s| s.log_score)
     }
 }
 
 /// Results of [`evaluate`].
 pub struct Evaluation {
     pub checkpoints: Vec<usize>,
-    pub samplers: Vec<MethodScores>,
-    pub baselines: Vec<MethodScores>,
+    pub em_sweep: MethodScores,
+    pub likelihood_weighting: MethodScores,
+    pub em: MethodScores,
+    pub majority_vote: MethodScores,
     pub num_labels: usize,
 }
 
-/// Simulates `num_seeds` data sets from the prior, runs likelihood weighting
-/// and importance sampling with both proposers for `num_samples` samples on
-/// each, and scores them
-/// and the baselines by the probability they give each item's true class.
+/// Simulates `num_seeds` data sets from the prior, runs importance sampling
+/// with the EM sweep proposer and likelihood weighting for `num_samples`
+/// samples on each, and scores them, Dawid-Skene EM and majority vote by the
+/// probability they give each item's true class.
 pub fn evaluate(
     num_seeds: u64,
     num_samples: usize,
@@ -1166,56 +1045,72 @@ pub fn evaluate(
         .filter(|&n| n < num_samples)
         .chain(std::iter::once(num_samples))
         .collect();
-    let mut lw = MethodScores::new("likelihood weighting");
-    let mut simple = MethodScores::new("IS, vote counts");
-    let mut counts = MethodScores::new("IS, counts");
-    let mut is = MethodScores::new("IS, EM sweep");
-    let mut majority = MethodScores::new("majority vote");
-    let mut em = MethodScores::new("Dawid-Skene EM");
-    let mut num_labels = 0;
+    let mut evaluation = Evaluation {
+        checkpoints,
+        em_sweep: MethodScores::new("IS, EM sweep"),
+        likelihood_weighting: MethodScores::new("likelihood weighting"),
+        em: MethodScores::new("Dawid-Skene EM"),
+        majority_vote: MethodScores::new("majority vote"),
+        num_labels: 0,
+    };
     for seed in 0..num_seeds {
         let dataset = simulate(seed, hyper, num_annotators, num_items, labels_per_item);
-        num_labels = dataset.label.len();
-        lw.add_run(
-            &run_likelihood_weighting(&dataset, num_samples),
-            &checkpoints,
-        );
-        simple.add_run(
-            &run_importance_sampling::<PseudoCountProposer>(&dataset, num_samples),
-            &checkpoints,
-        );
-        counts.add_run(
-            &run_importance_sampling::<CountProposer>(&dataset, num_samples),
-            &checkpoints,
-        );
-        is.add_run(
+        let truth = &dataset.true_label;
+        evaluation.num_labels = dataset.label.len();
+        evaluation.em_sweep.add_run(
             &run_importance_sampling::<DawidSkeneProposer>(&dataset, num_samples),
-            &checkpoints,
+            &evaluation.checkpoints,
+            truth,
         );
-        majority.add_probs(vec![majority_vote_probs(&dataset)]);
-        em.add_probs(vec![em_probs(&dataset)]);
+        evaluation.likelihood_weighting.add_run(
+            &run_likelihood_weighting(&dataset, num_samples),
+            &evaluation.checkpoints,
+            truth,
+        );
+        let started = Instant::now();
+        evaluation
+            .em
+            .add_baseline(&em_probs(&dataset), truth, started);
+        let started = Instant::now();
+        evaluation
+            .majority_vote
+            .add_baseline(&majority_vote_probs(&dataset), truth, started);
     }
-    Evaluation {
-        checkpoints,
-        samplers: vec![lw, simple, counts, is],
-        baselines: vec![majority, em],
-        num_labels,
-    }
+    evaluation
 }
 
 impl Evaluation {
+    /// Every method, the EM sweep first.
+    pub fn methods(&self) -> [&MethodScores; 4] {
+        [
+            &self.em_sweep,
+            &self.likelihood_weighting,
+            &self.em,
+            &self.majority_vote,
+        ]
+    }
+
+    fn samplers(&self) -> [&MethodScores; 2] {
+        [&self.em_sweep, &self.likelihood_weighting]
+    }
+
+    fn baselines(&self) -> [&MethodScores; 2] {
+        [&self.em, &self.majority_vote]
+    }
+
     /// Prints the scores, mean ± standard error over data sets.
     pub fn print(&self) {
-        let num_seeds = self.samplers[0].log_score.len();
+        let num_seeds = self.em_sweep.scores.len();
         println!(
-            "Mean log probability of the true class, averaged over items, mean ± standard error over {num_seeds} data sets"
+            "Mean log probability of the true class, averaged over items, mean ± standard error over {num_seeds} data sets ({} labels each)",
+            self.num_labels
         );
         print!("  {:22}", "samples");
         for n in &self.checkpoints {
             print!(" {:>16}", n);
         }
         println!();
-        for sampler in &self.samplers {
+        for sampler in self.samplers() {
             print!("  {:22}", sampler.name);
             for index in 0..self.checkpoints.len() {
                 let (m, se) = sampler.log_score_at(index);
@@ -1223,145 +1118,146 @@ impl Evaluation {
             }
             println!();
         }
-        for baseline in &self.baselines {
+        for baseline in self.baselines() {
             let (m, se) = baseline.log_score_at(0);
             println!("  {:22} {:>16}", baseline.name, format!("{m:.4} ± {se:.4}"));
         }
-        let last = self.checkpoints.len() - 1;
+
         println!();
         println!(
-            "  {:22} {:>18} {:>12} {:>12} {:>10}",
-            "", "P(true class)", "mean ESS", "min ESS", "seconds"
+            "  {:22} {:>16} {:>16} {:>16} {:>10} {:>10} {:>9}",
+            "", "log score", "P(true class)", "accuracy", "mean ESS", "min ESS", "seconds"
         );
-        for sampler in &self.samplers {
-            let (m, se) = sampler.prob_at(last);
-            let min_ess = sampler.ess.iter().copied().fold(f64::INFINITY, f64::min);
+        for method in self.methods() {
+            let last = method.last();
+            let cell = |stat: fn(&Score) -> f64| {
+                let (m, se) = method.stat_at(last, stat);
+                format!("{m:.4} ± {se:.4}")
+            };
+            let (mean_ess, min_ess) = if method.ess.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!("{:.1}", mean(&method.ess)),
+                    format!(
+                        "{:.1}",
+                        method.ess.iter().copied().fold(f64::INFINITY, f64::min)
+                    ),
+                )
+            };
             println!(
-                "  {:22} {:>18} {:>12.1} {:>12.1} {:>10.2}",
-                sampler.name,
-                format!("{m:.4} ± {se:.4}"),
-                mean(&sampler.ess),
+                "  {:22} {:>16} {:>16} {:>16} {:>10} {:>10} {:>9.4}",
+                method.name,
+                cell(|s| s.log_score),
+                cell(|s| s.prob),
+                cell(|s| s.accuracy),
+                mean_ess,
                 min_ess,
-                mean(&sampler.seconds)
+                mean(&method.seconds)
             );
         }
-        for baseline in &self.baselines {
-            let (m, se) = baseline.prob_at(0);
-            println!("  {:22} {:>18}", baseline.name, format!("{m:.4} ± {se:.4}"));
-        }
+
         println!();
-        let is = &self.samplers[3];
-        for other in self.samplers[..3].iter().chain(&self.baselines) {
-            let index = if other.log_score[0].len() == 1 {
-                0
-            } else {
-                last
-            };
-            let (m, se) = self.paired_difference(is, other, index);
+        for other in &self.methods()[1..] {
+            let (log_score, log_se) = self.paired_difference(other, |s| s.log_score);
+            let (accuracy, accuracy_se) = self.paired_difference(other, |s| s.accuracy);
             println!(
-                "  IS, EM sweep minus {:22} log score {m:+.4} ± {se:.4} (paired over data sets)",
+                "  IS, EM sweep minus {:22} log score {log_score:+.4} ± {log_se:.4}, accuracy {accuracy:+.4} ± {accuracy_se:.4} (paired over data sets)",
                 other.name
             );
         }
     }
 
-    /// Mean and standard error over data sets of `a`'s final log score minus
-    /// `b`'s log score at checkpoint `b_index`.
+    /// Mean and standard error over data sets of the EM sweep's final `stat`
+    /// minus `other`'s final `stat`.
     pub fn paired_difference(
         &self,
-        a: &MethodScores,
-        b: &MethodScores,
-        b_index: usize,
+        other: &MethodScores,
+        stat: impl Fn(&Score) -> f64,
     ) -> (f64, f64) {
-        let last = self.checkpoints.len() - 1;
-        let differences: Vec<f64> = a
-            .log_score
+        let (a, b) = (self.em_sweep.last(), other.last());
+        let differences: Vec<f64> = self
+            .em_sweep
+            .scores
             .iter()
-            .zip(&b.log_score)
-            .map(|(x, y)| x[last] - y[b_index])
+            .zip(&other.scores)
+            .map(|(x, y)| stat(&x[a]) - stat(&y[b]))
             .collect();
         mean_and_se(&differences)
     }
 
-    /// Writes the scores as CSV: method, samples, mean and standard error of
-    /// the log score and of the probability.  Baselines have samples 0.
+    /// Writes the scores as CSV: method, samples, and the mean and standard
+    /// error of the log score, the probability of the true class and the
+    /// accuracy.  Baselines have samples 0.
     pub fn write_csv(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut out = String::from("method,samples,log_score,log_score_se,prob,prob_se\n");
-        for sampler in &self.samplers {
-            for (index, n) in self.checkpoints.iter().enumerate() {
-                let (l, lse) = sampler.log_score_at(index);
-                let (p, pse) = sampler.prob_at(index);
-                out += &format!("{},{n},{l},{lse},{p},{pse}\n", sampler.name);
+        let mut out = String::from(
+            "method,samples,log_score,log_score_se,prob,prob_se,accuracy,accuracy_se\n",
+        );
+        for method in self.methods() {
+            for index in 0..=method.last() {
+                let samples = if method.ess.is_empty() {
+                    0
+                } else {
+                    self.checkpoints[index]
+                };
+                let (l, lse) = method.stat_at(index, |s| s.log_score);
+                let (p, pse) = method.stat_at(index, |s| s.prob);
+                let (a, ase) = method.stat_at(index, |s| s.accuracy);
+                out += &format!("{},{samples},{l},{lse},{p},{pse},{a},{ase}\n", method.name);
             }
-        }
-        for baseline in &self.baselines {
-            let (l, lse) = baseline.log_score_at(0);
-            let (p, pse) = baseline.prob_at(0);
-            out += &format!("{},0,{l},{lse},{p},{pse}\n", baseline.name);
         }
         std::fs::write(path, out)
     }
 
-    /// Writes an SVG plot with two panels, mean log probability and mean
-    /// probability of the true class against the number of samples (log
-    /// scale), with the baselines as dashed lines.
+    /// Writes an SVG plot with two panels, mean log probability of the true
+    /// class and accuracy against the number of samples (log scale), with the
+    /// baselines as dashed lines.
     pub fn write_svg(&self, path: &std::path::Path) -> std::io::Result<()> {
         let width = 1000.0;
         let height = 420.0;
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" font-family=\"sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n"
         );
-        let num_seeds = self.samplers[0].log_score.len();
         svg += &format!(
-            "<text x=\"{}\" y=\"20\" text-anchor=\"middle\" font-size=\"14\">Dawid-Skene: probability of the true class, mean over {num_seeds} simulated data sets ({} labels each)</text>\n",
+            "<text x=\"{}\" y=\"20\" text-anchor=\"middle\" font-size=\"14\">Dawid-Skene: mean over {} simulated data sets ({} labels each)</text>\n",
             width / 2.0,
+            self.em_sweep.scores.len(),
             self.num_labels
         );
-        svg += &self.panel(20.0, "mean log probability of true class", |m, i| {
-            m.log_score_at(i)
-        });
-        svg += &self.panel(
-            width / 2.0 + 10.0,
-            "mean probability of true class",
-            |m, i| m.prob_at(i),
-        );
-        let legend = [
-            ("IS, EM sweep", "#1f77b4", ""),
-            ("IS, vote counts", "#ff7f0e", ""),
-            ("IS, counts", "#9467bd", ""),
-            ("likelihood weighting", "#d62728", ""),
-            ("Dawid-Skene EM", "#2ca02c", "6,4"),
-            ("majority vote", "#7f7f7f", "6,4"),
-        ];
-        for (index, (name, color, dash)) in legend.iter().enumerate() {
-            let x = 20.0 + 165.0 * index as f64;
+        svg += &self.panel(20.0, "mean log probability of true class", |s| s.log_score);
+        svg += &self.panel(width / 2.0 + 10.0, "accuracy", |s| s.accuracy);
+        for (index, (method, color, dash)) in self.styled_methods().iter().enumerate() {
+            let x = 20.0 + 200.0 * index as f64;
             svg += &format!(
-                "<line x1=\"{x}\" y1=\"405\" x2=\"{}\" y2=\"405\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"{dash}\"/><text x=\"{}\" y=\"409\">{name}</text>\n",
+                "<line x1=\"{x}\" y1=\"405\" x2=\"{}\" y2=\"405\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"{dash}\"/><text x=\"{}\" y=\"409\">{}</text>\n",
                 x + 25.0,
-                x + 30.0
+                x + 30.0,
+                method.name
             );
         }
         svg += "</svg>\n";
         std::fs::write(path, svg)
     }
 
-    fn panel(
-        &self,
-        left: f64,
-        title: &str,
-        value: impl Fn(&MethodScores, usize) -> (f64, f64),
-    ) -> String {
+    /// Every method with its line color and dash pattern.
+    fn styled_methods(&self) -> [(&MethodScores, &'static str, &'static str); 4] {
+        [
+            (&self.em_sweep, "#1f77b4", ""),
+            (&self.likelihood_weighting, "#d62728", ""),
+            (&self.em, "#2ca02c", "6,4"),
+            (&self.majority_vote, "#7f7f7f", "6,4"),
+        ]
+    }
+
+    fn panel(&self, left: f64, title: &str, stat: fn(&Score) -> f64) -> String {
         let (plot_left, plot_top, plot_width, plot_height) = (left + 60.0, 50.0, 400.0, 290.0);
         let mut values = Vec::new();
-        for sampler in &self.samplers {
-            for index in 0..self.checkpoints.len() {
-                let (m, se) = value(sampler, index);
+        for method in self.methods() {
+            for index in 0..=method.last() {
+                let (m, se) = method.stat_at(index, stat);
                 values.push(m - se);
                 values.push(m + se);
             }
-        }
-        for baseline in &self.baselines {
-            values.push(value(baseline, 0).0);
         }
         let mut low = values.iter().copied().fold(f64::INFINITY, f64::min);
         let mut high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1402,41 +1298,30 @@ impl Evaluation {
                 text_y = y(v) + 4.0
             );
         }
-        for (baseline, color) in self.baselines.iter().zip(["#7f7f7f", "#2ca02c"]) {
-            let v = y(value(baseline, 0).0);
-            svg += &format!(
-                "<line x1=\"{plot_left}\" y1=\"{v}\" x2=\"{}\" y2=\"{v}\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"6,4\"/>\n",
-                plot_left + plot_width
-            );
-        }
-        for (sampler, color) in self
-            .samplers
-            .iter()
-            .zip(["#d62728", "#ff7f0e", "#9467bd", "#1f77b4"])
-        {
-            let band: Vec<String> = (0..self.checkpoints.len())
-                .map(|i| {
-                    let (m, se) = value(sampler, i);
-                    format!("{:.1},{:.1}", x(self.checkpoints[i]), y(m + se))
-                })
-                .chain((0..self.checkpoints.len()).rev().map(|i| {
-                    let (m, se) = value(sampler, i);
-                    format!("{:.1},{:.1}", x(self.checkpoints[i]), y(m - se))
-                }))
+        for (method, color, dash) in self.styled_methods() {
+            if method.ess.is_empty() {
+                // A baseline: one dashed line across the plot.
+                let v = y(method.stat_at(0, stat).0);
+                svg += &format!(
+                    "<line x1=\"{plot_left}\" y1=\"{v}\" x2=\"{}\" y2=\"{v}\" stroke=\"{color}\" stroke-width=\"2\" stroke-dasharray=\"{dash}\"/>\n",
+                    plot_left + plot_width
+                );
+                continue;
+            }
+            let point = |i: usize, offset: f64| {
+                let (m, se) = method.stat_at(i, stat);
+                format!("{:.1},{:.1}", x(self.checkpoints[i]), y(m + offset * se))
+            };
+            let n = self.checkpoints.len();
+            let band: Vec<String> = (0..n)
+                .map(|i| point(i, 1.0))
+                .chain((0..n).rev().map(|i| point(i, -1.0)))
                 .collect();
             svg += &format!(
                 "<polygon points=\"{}\" fill=\"{color}\" fill-opacity=\"0.2\" stroke=\"none\"/>\n",
                 band.join(" ")
             );
-            let line: Vec<String> = (0..self.checkpoints.len())
-                .map(|i| {
-                    format!(
-                        "{:.1},{:.1}",
-                        x(self.checkpoints[i]),
-                        y(value(sampler, i).0)
-                    )
-                })
-                .collect();
+            let line: Vec<String> = (0..n).map(|i| point(i, 0.0)).collect();
             svg += &format!(
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
                 line.join(" ")
@@ -1475,7 +1360,7 @@ fn main() {
     let hyper = Hyperparameters::default();
 
     // Small enough to enumerate: check both samplers against the exact
-    // posterior.
+    // posterior, and their average weight against the exact p(labels).
     let small = simulate(7, hyper, 4, 10, 3);
     let num_samples = 100_000;
     let exact = exact_posterior(&small);
@@ -1484,18 +1369,10 @@ fn main() {
         small.num_items,
         small.label.len()
     );
-    for (name, (posterior, ess)) in [
+    for (name, check) in [
         (
             "likelihood weighting",
             likelihood_weighting_posterior(&small, num_samples),
-        ),
-        (
-            "IS, vote counts",
-            importance_sampling_posterior::<PseudoCountProposer>(&small, num_samples),
-        ),
-        (
-            "IS, counts",
-            importance_sampling_posterior::<CountProposer>(&small, num_samples),
         ),
         (
             "IS, EM sweep",
@@ -1503,8 +1380,11 @@ fn main() {
         ),
     ] {
         println!(
-            "  {name:22} ESS {ess:9.1}   largest error in item class probabilities and prevalence means {:.4}",
-            posterior.max_abs_error(&exact)
+            "  {name:22} ESS {:9.1}   largest error in item class probabilities and prevalence means {:.4}   average weight / p(labels) {:.4} ± {:.4}",
+            check.ess,
+            check.posterior.max_abs_error(&exact.posterior),
+            check.weight_ratio(exact.log_evidence),
+            check.relative_se * check.weight_ratio(exact.log_evidence),
         );
     }
 
