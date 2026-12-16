@@ -26,6 +26,18 @@ cargo install cargo-llvm-cov --locked
 cargo test
 ```
 
+Runs that are too slow for CI, such as comparing samplers on larger data sets,
+belong in the evaluation suite: integration tests in `ferric/tests/eval_*.rs`
+marked `#[ignore = "evaluation suite; run with `cargo eval`"]`. `cargo test`
+compiles them but skips them, and CI runs only `cargo test`. Run the suite,
+in release mode and with its output shown, with:
+
+```bash
+cargo eval
+```
+
+`cargo eval` is an alias defined in `.cargo/config.toml`.
+
 ## 4. Generating Coverage Reports
 
 View in browser (HTML):

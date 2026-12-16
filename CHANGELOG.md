@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added a Dawid-Skene annotator model example, with an importance sampling
+  proposer built from a run of Dawid-Skene EM. It is checked against the
+  exact posterior and the exact probability of the labels, and the evaluation
+  suite compares it with likelihood weighting, Dawid-Skene EM and majority
+  vote on 100 simulated data sets.
+- Added an evaluation suite for runs too slow for CI: ignored tests in
+  `ferric/tests/eval_*.rs`, run with `cargo eval`.
 - Added array constants with a declared size: `const xs[n] : f64;` is
   supplied as a `Vec<f64>` that must have exactly `n` entries, and
   `const grid[n, m] : f64;` as a `Vec<Vec<f64>>`. They are indexed like

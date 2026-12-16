@@ -389,6 +389,29 @@ language example for indexed continuous observations and hierarchical
 dependencies. The current inference methods are not intended to solve this
 model well; later samplers will make this kind of posterior practical.
 
+### Dawid-Skene Annotator Model
+
+The example in `examples/dawid_skene.rs` is the annotator model of Dawid and
+Skene (1979), "Maximum Likelihood Estimation of Observer Error-Rates Using the
+EM Algorithm", *Journal of the Royal Statistical Society, Series C (Applied
+Statistics)* 28(1), 20–28, <https://doi.org/10.2307/2346806>, in its Bayesian
+form with Dirichlet priors. Each crowd label is an (item, annotator, class)
+triple, and each annotator has a confusion matrix over the labels they give.
+Its priors and default hyperparameters follow the crowdsourced annotation
+model of PPL Bench (Kulkarni et al. 2020, arXiv:2010.08886).
+
+The example's importance sampling proposer runs Dawid-Skene EM once, then
+sweeps over the items, drawing each item's true class given the classes
+already drawn and EM's estimates for the rest, and finally draws prevalence and
+confusion from their exact conditionals. On a small simulated data set it is
+checked against the exact posterior, and its average importance weight against
+the exact probability of the labels, which tests the proposal's log
+probability. The evaluation suite (`cargo eval`) then simulates 100 data sets
+from the prior and scores it, likelihood weighting, Dawid-Skene EM and majority
+vote by the log probability each gives every item's true class, a proper
+scoring rule, and by accuracy. It reports effective sample size and runtime,
+and writes a plot to `target/eval/dawid_skene.svg`.
+
 ### Radar Simulation Sketch
 
 The radar example in `examples/radar.rs` shows a richer simulation-only model.
