@@ -246,9 +246,11 @@ impl rats::Proposer<rand::rngs::ThreadRng> for RatsProposer {
             .map(|time| age(time) - data.xbar)
             .collect::<Vec<_>>();
 
-        let rats: Vec<Vec<(f64, f64)>> = (0..data.num_rats as usize)
-            .map(|rat| {
-                data.weight[rat]
+        let rats: Vec<Vec<(f64, f64)>> = data
+            .weight
+            .iter()
+            .map(|weights| {
+                weights
                     .iter()
                     .zip(&xs)
                     .filter_map(|(y, x)| y.map(|y| (*x, y)))

@@ -23,7 +23,7 @@ make_model! {
 
     let n : u64 ~ Poisson::new(2.0) max max_marbles;
     let true_blue[marble of n] : bool ~ Bernoulli::new(0.5);
-    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let draw[d of draws] : 0..n ~ if n == 0 { None } else { DiscreteUniform::new(0, n - 1) };
     let observed_blue[d of draws] : bool ~ Bernoulli::new(if true_blue[draw[d]] { 0.9 } else { 0.1 });
 
     observe observed_blue;
@@ -40,7 +40,7 @@ make_model! {
     const draws : u64;
 
     let n : u64 ~ Poisson::new(1.0) max 3;
-    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let draw[d of draws] : i64 ~ if n == 0 { None } else { DiscreteUniform::new(0, n - 1) };
     let shifted[d of draws] : i64 = draw[d] + 100;
     let last_marble_draws : u64 = draw.iter().filter(|&&d| d as u64 == n - 1).count() as u64;
 

@@ -4,9 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Added array constants with a declared size: `const xs[n] : f64;` is
+  supplied as a `Vec<f64>` that must have exactly `n` entries, and
+  `const grid[n, m] : f64;` as a `Vec<Vec<f64>>`. They are indexed like
+  indexed variables, `xs[i]` or `grid[i, j]`, with indices of any integer
+  type.
+- **Breaking:** a constant can no longer have a `Vec`, array or slice type.
+  Replace `const xs : Vec<f64>;` with `const xs[n] : f64;`, and `xs[i as usize]`
+  with `xs[i]`.
+- Added range types: a constant or variable declared as `x : 0..n` holds a
+  `u64` less than `n`. Values outside the range panic, for constants and
+  observations when a sampler is created. The `n` of a range, and the size of
+  an array constant, must be a literal or a constant or variable declared `u64`
+  (or itself `0..m`).
+- `DiscreteUniform::new` accepts bounds of any integer type, so a `u64` count
+  `n` can be passed as `DiscreteUniform::new(0, n - 1)` without a cast. Samples
+  are still `i64`.
+- **Breaking:** every index into an array constant or an indexed variable must
+  be known at compile time to be in range, so a variable used as an index needs
+  a range type. For example, `let draw : i64 ~ ...` becomes
+  `let draw : 0..n ~ ...` if it is used as `true_blue[draw]`.
+- Fixed two dependencies that did not compile: one that ends in `None` on one
+  branch and uses several indices (`x[i, j]`) on another, and a block that ends
+  in an expression starting with an indexed variable (`{ x[i] + 1 }`).
+- A dependency no longer needs `.clone()` to use a constant by value, as in
+  `Dirichlet::new(alpha)`. (Reading a random variable never needed one.)
 - Added undefined variables. Ending a dependency, or one of its branches, with
   `None` makes the variable undefined in that world, as in
-  `if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) }`.
+  `if n == 0 { None } else { DiscreteUniform::new(0, n - 1) }`.
   Anything that reads an undefined variable is undefined too, a world in
   which an observed variable is undefined is rejected, and queries of
   variables that can be undefined return `Option<T>` (or `Vec<Option<T>>`).

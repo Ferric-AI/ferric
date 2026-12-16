@@ -79,7 +79,7 @@ make_model! {
         MultivariateNormal::new(origin_3d(), wide_covariance())
     } else {
         MultivariateNormal::new(
-            aircraft_location[aircraft, time - 1].clone(),
+            aircraft_location[aircraft, time - 1],
             transition_covariance(),
         )
     };
@@ -88,7 +88,7 @@ make_model! {
         Poisson::new(1.2) max max_real_blips_per_aircraft;
     let real_blip_location[aircraft of n, blip of max_real_blips_per_aircraft, time of time_steps] : DVector<f64> ~
         MultivariateNormal::new(
-            aircraft_location[aircraft, time].clone(),
+            aircraft_location[aircraft, time],
             blip_covariance(),
         );
 
@@ -102,12 +102,12 @@ make_model! {
         for aircraft in 0..n {
             let count = num_real_blip[aircraft, time];
             for blip in 0..count {
-                locations.insert(BlipLocation::from(real_blip_location[aircraft, blip, time].clone()));
+                locations.insert(BlipLocation::from(real_blip_location[aircraft, blip, time]));
             }
         }
         let false_count = num_false_blip[time];
         for false_blip in 0..false_count {
-            locations.insert(BlipLocation::from(false_blip_location[false_blip, time].clone()));
+            locations.insert(BlipLocation::from(false_blip_location[false_blip, time]));
         }
         locations
     };

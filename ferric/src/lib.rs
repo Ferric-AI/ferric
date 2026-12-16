@@ -174,14 +174,14 @@
 //!     Bernoulli::new(0.0)
 //! };
 //! let age[person of n] : u64 = {
-//!     let mut age = t;
+//!     let mut last = t;
 //!     for time in 0..t {
 //!         if !alive[person, time] {
-//!             age = time;
+//!             last = time;
 //!             break;
 //!         }
 //!     }
-//!     age
+//!     last
 //! };
 //! observe age;
 //! query survival;
@@ -190,6 +190,76 @@
 //! Indexed query values are nested `Vec`s. Indexed observations are nested
 //! `Vec<Option<T>>`; `Some(value)` observes that entry and `None` masks it as
 //! missing.
+//!
+//! # Array Constants
+//!
+//! A constant can be an array of a declared size, which is an earlier constant
+//! or an integer literal. The type after the `:` is the type of one entry:
+//!
+//! ```
+//! # use ferric::make_model;
+//! # make_model! {
+//! #     name labels;
+//! #     use ferric::distributions::Categorical;
+//! #     use ferric::distributions::Dirichlet;
+//! const num_classes : u64;
+//! const num_items : u64;
+//! const num_labels : u64;
+//! const prior[num_classes] : f64;
+//! const label_item[num_labels] : 0..num_items;
+//!
+//! let prevalence : Vec<f64> ~ Dirichlet::new(prior);
+//! let true_label[item of num_items] : 0..num_classes ~ Categorical::new(prevalence);
+//! let label_class[l of num_labels] : 0..num_classes = true_label[label_item[l]];
+//! #     query label_class;
+//! # }
+//! # let model = labels::Model {
+//! #     num_classes: 2,
+//! #     num_items: 2,
+//! #     num_labels: 3,
+//! #     prior: vec![1.0, 1.0],
+//! #     label_item: vec![0, 1, 0],
+//! # };
+//! # let sample = model.sample_iter().next().unwrap();
+//! # assert_eq!(sample.label_class[0], sample.label_class[2]);
+//! ```
+//!
+//! An array constant is supplied as a `Vec` (nested for `const grid[n, m]`),
+//! and creating a sampler panics unless it has exactly the declared number of
+//! entries. A constant cannot have a `Vec`, array or slice type.
+//!
+//! Indices of array constants and indexed variables may have any integer type,
+//! so they need no casts, and a dependency never needs `.clone()` to use a
+//! constant or a random variable. Indexing an array constant does not copy
+//! it; using the whole array by value, as in `Dirichlet::new(prior)`, does.
+//!
+//! # Ranges And Index Checking
+//!
+//! A constant or random variable declared as `x : 0..n` holds a `u64` that is
+//! less than `n`. For a constant, `n` is an earlier constant or an integer
+//! literal; for a random variable that is not observed it may also be an
+//! earlier random variable. A named `n` must be declared `u64` (or `0..m`).
+//!
+//! Every index into an array constant or indexed variable must be known, when
+//! the model is compiled, to be in range. Above, `true_label[label_item[l]]`
+//! is accepted because `true_label` has `num_items` entries and `label_item`
+//! holds values in `0..num_items`. If `label_item` were declared as `u64`, or
+//! with another range, the model would not compile:
+//!
+//! ```compile_fail
+//! # use ferric::make_model;
+//! make_model! {
+//!     name unchecked;
+//!     const num_items : u64;
+//!     const num_labels : u64;
+//!     const label_item[num_labels] : u64;
+//!     const weight[num_items] : f64;
+//!     let label_weight[l of num_labels] : f64 = weight[label_item[l]];
+//!     query label_weight;
+//! }
+//! ```
+//!
+//! The README lists the index expressions that Ferric understands.
 //!
 //! # Random Lengths And `max`
 //!
@@ -260,7 +330,7 @@ pub mod distributions;
 
 // re-export FeOption and its variants for generated code
 #[doc(hidden)]
-pub use self::core::FeOption;
+pub use self::core::{FeOption, InRange, check_range};
 #[doc(hidden)]
 pub use FeOption::{Known, Null, Unknown};
 

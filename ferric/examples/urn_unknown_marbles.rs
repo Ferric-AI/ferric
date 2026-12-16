@@ -14,8 +14,8 @@ make_model! {
     // With no marbles there is nothing to draw, so each draw is undefined,
     // and so is everything that reads it.  An undefined variable can never be
     // observed, so worlds with no marbles are rejected.
-    let draw[draw_idx of draws] : i64 ~
-        if n == 0 { None } else { DiscreteUniform::new(0, n as i64 - 1) };
+    let draw[draw_idx of draws] : 0..n ~
+        if n == 0 { None } else { DiscreteUniform::new(0, n - 1) };
     let observed_blue[draw_idx of draws] : bool ~
         Bernoulli::new(if true_blue[draw[draw_idx]] { 0.9 } else { 0.1 });
 

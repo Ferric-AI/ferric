@@ -8,7 +8,7 @@ make_model! {
     use ferric::distributions::Multinomial;
 
     let category_probs : Vec<f64> ~ Dirichlet::new(vec![1.0, 1.0, 1.0]);
-    let observed_counts : Vec<u64> ~ Multinomial::new(30, category_probs.clone());
+    let observed_counts : Vec<u64> ~ Multinomial::new(30, category_probs);
 
     observe observed_counts;
     query category_probs;

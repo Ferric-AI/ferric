@@ -1,0 +1,5 @@
+error: constant `alpha` cannot have an array type: declare its size and the type of one entry, as in `const alpha[n] : f64;` (or `const alpha[n, m] : f64;` for an array of arrays)
+ --> tests/ui/semantic_err_08.rs:7:19
+  |
+7 |     const alpha : Vec<f64>;
+  |                   ^^^

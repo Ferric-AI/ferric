@@ -15,10 +15,33 @@ pub struct IndexRangeAst {
     pub upper_ident: Ident,
 }
 
+/// The size of one dimension of an array constant, or the `n` of a range type
+/// `0..n`: the name of an earlier declaration or an integer literal.
+#[derive(Clone)]
+pub enum Bound {
+    Name(Ident),
+    Literal(syn::LitInt),
+}
+
+impl quote::ToTokens for Bound {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            Bound::Name(ident) => ident.to_tokens(tokens),
+            Bound::Literal(lit) => lit.to_tokens(tokens),
+        }
+    }
+}
+
 /// Constant declaration supplied when a model is instantiated.
+///
+/// `const name[n, m] : Type;` declares an array constant with exactly `n`
+/// rows of `m` entries each, supplied as a `Vec<Vec<Type>>`.
 pub struct ConstAst {
     pub const_ident: Ident,
+    pub dims: Vec<Bound>,
     pub type_ident: Type,
+    /// The `n` of a constant declared as `0..n`, whose `type_ident` is `u64`.
+    pub range: Option<Bound>,
     pub order: usize,
 }
 
@@ -27,6 +50,8 @@ pub struct StmtAst {
     pub var_ident: Ident,
     pub indices: Vec<IndexRangeAst>,
     pub type_ident: Type,
+    /// The `n` of a variable declared as `0..n`, whose `type_ident` is `u64`.
+    pub range: Option<Bound>,
     pub dependency: TokenStream,
     pub max_expr: Option<Expr>,
     pub max_const_ident: Option<Ident>,
@@ -67,12 +92,19 @@ impl Parse for ModelAst {
             if input.peek(Token![const]) {
                 input.parse::<Token![const]>().expect("peek confirmed");
                 let const_ident: Ident = input.parse()?;
+                let dims = if input.peek(syn::token::Bracket) {
+                    parse_const_dims(input)?
+                } else {
+                    Vec::new()
+                };
                 input.parse::<Token![:]>()?;
-                let type_ident: Type = input.parse()?;
+                let (type_ident, range) = parse_type(input)?;
                 input.parse::<Token![;]>()?;
                 consts.push(ConstAst {
                     const_ident,
+                    dims,
                     type_ident,
+                    range,
                     order,
                 });
                 order += 1;
@@ -87,7 +119,7 @@ impl Parse for ModelAst {
                     Vec::new()
                 };
                 input.parse::<Token![:]>()?;
-                let type_ident: Type = input.parse()?;
+                let (type_ident, range) = parse_type(input)?;
                 let is_stochastic = if input.peek(Token![~]) {
                     input.parse::<Token![~]>().expect("peek confirmed");
                     true
@@ -104,6 +136,7 @@ impl Parse for ModelAst {
                     var_ident,
                     indices,
                     type_ident,
+                    range,
                     dependency,
                     max_expr,
                     max_const_ident,
@@ -153,6 +186,62 @@ impl Parse for ModelAst {
             observes,
         })
     }
+}
+
+fn parse_bound(input: ParseStream, expected: &str) -> Result<Bound> {
+    if input.peek(syn::LitInt) {
+        let lit: syn::LitInt = input.parse()?;
+        // Also rejects a negative number, which parses as a literal.
+        lit.base10_parse::<u64>()?;
+        Ok(Bound::Literal(lit))
+    } else if input.peek(Ident) {
+        Ok(Bound::Name(input.parse()?))
+    } else {
+        Err(input.error(expected))
+    }
+}
+
+/// Parse a Rust type, or a range type `0..n`, whose values are `u64`.
+fn parse_type(input: ParseStream) -> Result<(Type, Option<Bound>)> {
+    if !input.peek(syn::LitInt) {
+        return Ok((input.parse()?, None));
+    }
+    let start: syn::LitInt = input.parse()?;
+    if start.base10_digits() != "0" {
+        return Err(Error::new(start.span(), "a range type must start at 0"));
+    }
+    if input.peek(Token![..=]) {
+        return Err(input.error("a range type excludes its upper bound: write `0..n`"));
+    }
+    input.parse::<Token![..]>()?;
+    let upper = parse_bound(
+        input,
+        "the upper bound of a range type must be an integer literal or the name of a constant or variable",
+    )?;
+    Ok((syn::parse_quote!(u64), Some(upper)))
+}
+
+fn parse_const_dims(input: ParseStream) -> Result<Vec<Bound>> {
+    let content;
+    let bracket = bracketed!(content in input);
+    let mut dims = Vec::new();
+    while !content.is_empty() {
+        dims.push(parse_bound(
+            &content,
+            "the size of an array constant must be an integer literal or a constant identifier",
+        )?);
+        if content.is_empty() {
+            break;
+        }
+        content.parse::<Token![,]>()?;
+    }
+    if dims.is_empty() {
+        return Err(Error::new(
+            bracket.span,
+            "an array constant needs at least one size, as in `const xs[n] : f64;`",
+        ));
+    }
+    Ok(dims)
 }
 
 fn parse_indices(input: ParseStream) -> Result<Vec<IndexRangeAst>> {
@@ -298,6 +387,26 @@ fn test_parse_errors_per_token() {
     assert!(parse2::<ModelAst>(quote!(name m; const n : ;)).is_err());
     // `const n : u64` with no trailing `;`.
     assert!(parse2::<ModelAst>(quote!(name m; const n : u64)).is_err());
+
+    // An array constant needs a size.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[] : u64;)).is_err());
+    // The size is a literal or an identifier, not an expression.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[n + 1] : u64;)).is_err());
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[-1] : u64;)).is_err());
+    // Missing comma between sizes.
+    assert!(parse2::<ModelAst>(quote!(name m; const xs[n m] : u64;)).is_err());
+
+    // --- range types ---
+    for bad in [
+        quote!(name m; const x : 1..n;),
+        quote!(name m; const x : 0..=n;),
+        quote!(name m; const x : 0..;),
+        quote!(name m; const x : 0;),
+        quote!(name m; const x : 0..n + 1;),
+        quote!(name m; let x : 0..-1 = 0;),
+    ] {
+        assert!(parse2::<ModelAst>(bad).is_err());
+    }
 
     // --- let statement ---
     // `let` with no var_ident.
@@ -445,6 +554,55 @@ fn test_parse_const_and_indexed_stmt() {
     assert_eq!(model_ast.stmts[0].indices[1].index_ident, exp_col);
     assert_eq!(model_ast.stmts[0].indices[1].upper_ident, exp_m);
     assert!(model_ast.stmts[0].max_expr.is_none());
+}
+
+#[test]
+fn test_parse_array_const() {
+    use quote::quote;
+    use syn::parse2;
+
+    let model_ast = parse2::<ModelAst>(quote!(
+        name arrays;
+        const n : u64;
+        const xs[n] : f64;
+        const grid[n, 3,] : u64;
+    ))
+    .unwrap();
+
+    assert!(model_ast.consts[0].dims.is_empty());
+    assert_eq!(model_ast.consts[1].dims.len(), 1);
+    assert!(matches!(&model_ast.consts[1].dims[0], Bound::Name(ident) if ident == "n"));
+    assert_eq!(model_ast.consts[2].dims.len(), 2);
+    assert!(
+        matches!(&model_ast.consts[2].dims[1], Bound::Literal(lit) if lit.base10_digits() == "3")
+    );
+}
+
+#[test]
+fn test_parse_range_types() {
+    use quote::quote;
+    use syn::{parse_quote, parse2};
+
+    let model_ast = parse2::<ModelAst>(quote!(
+        name ranges;
+        const n : u64;
+        const xs[n] : 0..3;
+        let y : 0..n ~ Categorical::new(p);
+        let z[i of n] : 0..n = i;
+    ))
+    .unwrap();
+
+    let u64_type: Type = parse_quote!(u64);
+    assert!(model_ast.consts[0].range.is_none());
+    assert!(matches!(
+        &model_ast.consts[1].range,
+        Some(Bound::Literal(_))
+    ));
+    assert_eq!(model_ast.consts[1].type_ident, u64_type);
+    for stmt in &model_ast.stmts {
+        assert!(matches!(&stmt.range, Some(Bound::Name(ident)) if ident == "n"));
+        assert_eq!(stmt.type_ident, u64_type);
+    }
 }
 
 #[test]

@@ -20,7 +20,7 @@ fn dirichlet_multinomial() {
 
         let theta : Vec<f64> ~ Dirichlet::new( vec![1.0, 1.0, 1.0] );
 
-        let counts : Vec<u64> ~ Multinomial::new( 10, theta.clone() );
+        let counts : Vec<u64> ~ Multinomial::new( 10, theta );
 
         observe counts;
         query theta;

@@ -9,6 +9,7 @@ use crate::parse::ModelAst;
 mod analyze;
 use crate::analyze::analyze;
 mod codegen;
+mod ranges;
 use crate::codegen::codegen;
 
 //

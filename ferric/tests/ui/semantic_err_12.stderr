@@ -1,0 +1,5 @@
+error: the size of `means` is `n`, which must be declared `u64`, but it is declared `usize`
+ --> tests/ui/semantic_err_12.rs:8:17
+  |
+8 |     const means[n] : f64;
+  |                 ^
