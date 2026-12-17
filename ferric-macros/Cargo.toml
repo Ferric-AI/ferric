@@ -1,11 +1,10 @@
 [package]
 name = "ferric-macros"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-authors = ["Nimar Arora <nimar.arora@gmail.com>"]
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-description = "A Probablistic Programming Language with a declarative syntax for random variables."
+description = "A Probabilistic Programming Language with a declarative syntax for random variables."
 readme = "../README.md"
 repository = "https://github.com/Ferric-AI/ferric"
 homepage = "https://github.com/Ferric-AI/ferric"

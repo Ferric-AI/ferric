@@ -146,7 +146,7 @@ impl<R: rand::Rng, const CLASS: u64> ranged::Proposer<R> for ProposesClass<CLASS
     fn new(_data: &ranged::ObservedData) -> Self {
         ProposesClass
     }
-    fn propose(&mut self, _rng: &mut R) -> ranged::Proposal {
+    fn propose(&self, _rng: &mut R) -> ranged::Proposal {
         let mut proposal = ranged::Proposal::new(0.0);
         proposal.class = Some(CLASS);
         proposal

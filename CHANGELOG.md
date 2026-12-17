@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+- Samplers can draw on several threads: `sample_iter`,
+  `weighted_sample_iter`, `importance_sampler` and `importance_sample_iter`
+  return a `ferric::Samples` iterator, which samples on the calling thread as
+  before unless `.parallelism(n)` asks for worker threads (`0` for one per
+  core). Worker threads draw at most one sample each ahead of those taken and
+  share one copy of the constants and observations, and an importance
+  sampler's one proposer.
+- **Breaking:** `Proposer::propose` takes `&self`, so a proposer is a fixed
+  proposal distribution that keeps no history, and an importance sampling
+  proposer must be `Send + Sync + 'static`.
+- Observed arrays are no longer copied for every weighted sample.
 - Added a Dawid-Skene annotator model example, with an importance sampling
   proposer built from a run of Dawid-Skene EM. It is checked against the
   exact posterior and the exact probability of the labels, and the evaluation

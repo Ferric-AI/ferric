@@ -161,7 +161,7 @@ impl urn_is::Proposer<R> for FillToMax {
         FillToMax
     }
 
-    fn propose(&mut self, rng: &mut R) -> urn_is::Proposal {
+    fn propose(&self, rng: &mut R) -> urn_is::Proposal {
         let mut log_prob = 0.0;
         let mut cells = Vec::new();
         for _ in 0..MAX {
@@ -196,7 +196,7 @@ impl urn_is::Proposer<R> for ProposeCountAndCells {
         ProposeCountAndCells
     }
 
-    fn propose(&mut self, rng: &mut R) -> urn_is::Proposal {
+    fn propose(&self, rng: &mut R) -> urn_is::Proposal {
         let n = rng.gen_range(0..=MAX);
         let mut log_prob = -((MAX + 1) as f64).ln();
         let mut cells = Vec::new();

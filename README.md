@@ -12,7 +12,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferric = "0.2"
+ferric = "0.3"
 ```
 
 ## How it works
@@ -181,7 +181,7 @@ impl signal_is::Proposer<rand::rngs::ThreadRng> for SignalProposer {
         }
     }
 
-    fn propose(&mut self, rng: &mut rand::rngs::ThreadRng) -> signal_is::Proposal {
+    fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> signal_is::Proposal {
         let signal = self.dist.sample(rng);
         let log_prob =
             <Normal as Distribution<rand::rngs::ThreadRng>>::log_prob(&self.dist, &signal);
@@ -191,6 +191,79 @@ impl signal_is::Proposer<rand::rngs::ThreadRng> for SignalProposer {
     }
 }
 ```
+
+### Parallel sampling
+
+Rejection sampling, likelihood weighting and importance sampling each draw
+independent samples, so they can draw them on several threads.  By default
+each `next()` draws one sample on the calling thread; call `.parallelism(n)` on
+the iterator, before taking any samples, to draw them on worker threads
+instead: `0` uses one thread per core and `n > 0` uses `n` threads.
+
+```rust
+model.sample_iter().parallelism(0)
+model.weighted_sample_iter().parallelism(4)
+model.importance_sampler::<P>().parallelism(0)
+```
+
+With worker threads, the iterator works like a semaphore of samples.  Each
+`next()` lets the workers draw one more sample, and they start one sample
+ahead per thread, so a free thread draws the next sample while slower ones are
+still working.  No more than one sample per thread is ever drawn beyond those
+taken, and dropping the iterator stops the threads once their current sample is
+done.  Samples come in the order they are finished.
+
+Each worker thread has its own world and random number generator.  The
+constants and observations are copied out of the model once, as on the calling
+thread, and every worker reads that one copy, so a large data set is never
+duplicated per thread.  For importance sampling, the sampler builds one
+proposer with `Proposer::new` and every worker draws from it.  A proposer is a
+fixed proposal distribution: `propose` takes `&self`, so it cannot keep any
+history, and the proposer must be `Send + Sync` to be shared.
+
+```rust
+use ferric::make_model;
+
+make_model! {
+    name coin;
+    use ferric::distributions::Bernoulli;
+    use ferric::distributions::Uniform;
+
+    let fair : bool ~ Bernoulli::new(0.5);
+    let bias : f64 ~ Uniform::new(0.0, 1.0);
+    let flip : bool ~ Bernoulli::new(if fair { 0.5 } else { bias });
+
+    observe flip;
+    query fair;
+    query bias;
+}
+
+let model = coin::Model { flip: true };
+let mut fair = Vec::new();
+let mut unfair_bias = Vec::new();
+let mut log_weights = Vec::new();
+for ws in model.weighted_sample_iter().parallelism(0).take(10_000) {
+    fair.push(ws.sample.fair as u8 as f64);
+    unfair_bias.push(if ws.sample.fair { 0.0 } else { ws.sample.bias });
+    log_weights.push(ws.log_weight);
+}
+let prob_fair = ferric::weighted_mean(&fair, &log_weights);
+let bias_if_unfair = ferric::weighted_mean(&unfair_bias, &log_weights) / (1.0 - prob_fair);
+```
+
+An unfair coin has an unknown `bias`, a continuous variable with a uniform
+prior.  `bias` is drawn in every sample, but the flip only depends on it when
+the coin is unfair.  One head cannot tell the two hypotheses apart: averaged
+over its uniform bias, an unfair coin also lands heads half the time, so
+`prob_fair` is close to 1/2.  The head does teach us about the bias, though:
+given that the coin is unfair, the posterior of `bias` is Beta(2, 1), and
+`bias_if_unfair` is close to its mean of 2/3.
+
+On a 2,000-item Dawid-Skene model, importance sampling and likelihood weighting
+run about 2x faster on 2 threads and 3.5x faster on 4; `cargo eval` runs the
+timing in `ferric/tests/eval_parallel_scaling.rs`.  Handing each sample from a
+worker to the caller costs a few microseconds, so models whose samples are much
+cheaper than that are faster on the calling thread.
 
 ## Indexed random variables
 

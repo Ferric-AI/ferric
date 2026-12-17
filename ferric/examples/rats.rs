@@ -282,7 +282,7 @@ impl rats::Proposer<rand::rngs::ThreadRng> for RatsProposer {
         Self { rats }
     }
 
-    fn propose(&mut self, rng: &mut rand::rngs::ThreadRng) -> rats::Proposal {
+    fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> rats::Proposal {
         let mut log_prob = 0.0;
         let mut proposed_alphas = Vec::new();
         let mut proposed_betas = Vec::new();

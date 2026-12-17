@@ -1,0 +1,26 @@
+error[E0277]: `Cell<bool>` cannot be shared between threads safely
+  --> tests/ui/proposer_err_02.rs:41:40
+   |
+41 |     let _ = model.importance_sampler::<Alternating>().next();
+   |                   ------------------   ^^^^^^^^^^^ `Cell<bool>` cannot be shared between threads safely
+   |                   |
+   |                   required by a bound introduced by this call
+   |
+   = help: within `Alternating`, the trait `Sync` is not implemented for `Cell<bool>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicBool` instead
+note: required because it appears within the type `Alternating`
+  --> tests/ui/proposer_err_02.rs:20:8
+   |
+20 | struct Alternating {
+   |        ^^^^^^^^^^^
+note: required by a bound in `Model::importance_sampler`
+  --> tests/ui/proposer_err_02.rs:9:1
+   |
+ 9 | / make_model! {
+10 | |     name coin;
+11 | |     use ferric::distributions::Bernoulli;
+...  |
+17 | |     query fair;
+18 | | }
+   | |_^ required by this bound in `Model::importance_sampler`
+   = note: this error originates in the macro `make_model` (in Nightly builds, run with -Z macro-backtrace for more info)

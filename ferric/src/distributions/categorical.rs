@@ -28,7 +28,6 @@ use crate::distributions::Distribution;
 /// ```
 pub struct Categorical {
     probs: Vec<f64>,
-    cumulative: Vec<f64>,
 }
 
 impl Categorical {
@@ -41,7 +40,7 @@ impl Categorical {
     ///
     /// Returns `Err` if `probs` is empty, any weight is negative, or the
     /// total weight is zero.
-    pub fn new(probs: Vec<f64>) -> Result<Categorical, String> {
+    pub fn new(mut probs: Vec<f64>) -> Result<Categorical, String> {
         if probs.is_empty() {
             return Err("Categorical: probs must not be empty".into());
         }
@@ -52,17 +51,12 @@ impl Categorical {
         if total <= 0.0 {
             return Err("Categorical: probabilities must sum to a positive value".into());
         }
-        let normalised: Vec<f64> = probs.iter().map(|&p| p / total).collect();
-        let mut cumulative = Vec::with_capacity(normalised.len());
-        let mut acc = 0.0f64;
-        for &p in &normalised {
-            acc += p;
-            cumulative.push(acc);
+        // Normalise in place: a model may build one distribution per array
+        // cell for every sample, so it allocates nothing beyond `probs`.
+        for p in &mut probs {
+            *p /= total;
         }
-        Ok(Categorical {
-            probs: normalised,
-            cumulative,
-        })
+        Ok(Categorical { probs })
     }
 }
 
@@ -71,9 +65,13 @@ impl<R: Rng + ?Sized> Distribution<R> for Categorical {
 
     fn sample(&self, rng: &mut R) -> usize {
         let u: f64 = rng.r#gen();
-        self.cumulative
+        let mut cumulative = 0.0f64;
+        self.probs
             .iter()
-            .position(|&c| u < c)
+            .position(|&p| {
+                cumulative += p;
+                u < cumulative
+            })
             .unwrap_or(self.probs.len() - 1)
     }
 
