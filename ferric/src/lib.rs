@@ -102,7 +102,8 @@
 //! Rejection sampling is available through `sample_iter()` and is only
 //! appropriate when all observations are discrete. Self-normalised importance
 //! sampling is available through `weighted_sample_iter()` when every observed
-//! variable is stochastic:
+//! variable is stochastic.  Both sample on the calling thread; see
+//! [Parallel Sampling](#parallel-sampling) to use several threads.
 //!
 //! ```
 //! use ferric::{make_model, weighted_mean};
@@ -137,10 +138,12 @@
 //!
 //! User-proposal importance sampling is available through
 //! `importance_sampler::<P>()`. Each generated model module includes an
-//! `ObservedData` struct, a `Proposal` struct, and a `Proposer<R>` trait. Ferric
-//! calls `Proposer::new(&ObservedData)` once before sampling so the
+//! `ObservedData` struct, a `Proposal` struct, and a `Proposer<R>` trait.
+//! Ferric calls `Proposer::new(&ObservedData)` once per sampler, so the
 //! proposer can build proposal distributions from constants and observations.
-//! Each call to `Proposer::propose` returns proposed latent stochastic values
+//! The proposer is a fixed proposal distribution: `Proposer::propose` takes
+//! `&self`, draws each proposal independently of the earlier ones, and must
+//! not change the proposer.  Each call to `Proposer::propose` returns proposed latent stochastic values
 //! and their joint proposal `log_prob`; omitted proposal fields are sampled
 //! from the model prior. Ferric then computes
 //! `log p_model(proposed values) - log q(proposed values)` and adds the usual
@@ -153,6 +156,58 @@
 //! for example,
 //! `FERRIC_DEBUG_IMPORTANCE=1 cargo run -p ferric --example rats` traces the
 //! first importance sample in each rats experiment.
+//!
+//! # Parallel Sampling
+//!
+//! Rejection sampling, likelihood weighting and importance sampling draw
+//! independent samples, and each returns a [`Samples`] iterator, which draws
+//! them on the calling thread by default.  Call [`Samples::parallelism`]
+//! before taking any samples to draw them on worker threads instead: `0` uses
+//! one thread per core, and `n > 0` uses `n` threads.
+//!
+//! Worker threads draw at most one sample each ahead of those taken: each
+//! call to `next` lets them draw one more, and a free thread draws it while
+//! slower ones are still working.  Samples come in the order they are
+//! finished, and dropping the iterator stops the threads.  The constants and
+//! observations are copied out of the model once and shared by every worker.
+//! An importance sampler builds one proposer, which every worker shares, so
+//! the proposer must be `Send + Sync`.
+//!
+//! ```
+//! use ferric::make_model;
+//!
+//! make_model! {
+//!     name parallel_coin;
+//!     use ferric::distributions::Bernoulli;
+//!     use ferric::distributions::Uniform;
+//!
+//!     let fair : bool ~ Bernoulli::new(0.5);
+//!     let bias : f64 ~ Uniform::new(0.0, 1.0);
+//!     let flip : bool ~ Bernoulli::new(if fair { 0.5 } else { bias });
+//!
+//!     observe flip;
+//!     query fair;
+//!     query bias;
+//! }
+//!
+//! let model = parallel_coin::Model { flip: true };
+//! let mut fair = Vec::new();
+//! let mut unfair_bias = Vec::new();
+//! let mut log_weights = Vec::new();
+//! // One worker thread per core.
+//! for ws in model.weighted_sample_iter().parallelism(0).take(2_000) {
+//!     fair.push(ws.sample.fair as u8 as f64);
+//!     unfair_bias.push(if ws.sample.fair { 0.0 } else { ws.sample.bias });
+//!     log_weights.push(ws.log_weight);
+//! }
+//! let prob_fair = ferric::weighted_mean(&fair, &log_weights);
+//! let bias_if_unfair = ferric::weighted_mean(&unfair_bias, &log_weights) / (1.0 - prob_fair);
+//! // Averaged over its uniform bias, an unfair coin lands heads half the
+//! // time, so one head leaves P(fair) at 1/2 ...
+//! assert!((prob_fair - 0.5).abs() < 0.1);
+//! // ... but it moves the bias of an unfair coin to Beta(2, 1), mean 2/3.
+//! assert!((bias_if_unfair - 2.0 / 3.0).abs() < 0.1);
+//! ```
 //!
 //! # Indexed Random Variables
 //!
@@ -329,6 +384,7 @@ pub mod core;
 pub mod distributions;
 
 // re-export FeOption and its variants for generated code
+pub use self::core::Samples;
 #[doc(hidden)]
 pub use self::core::{FeOption, InRange, check_range};
 #[doc(hidden)]

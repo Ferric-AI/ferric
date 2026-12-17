@@ -1,5 +1,6 @@
 [build]
-rustdocflags = ["--html-in-header", "doc/katex.html"]
+# docs.rs reads the same header from ferric/Cargo.toml.
+rustdocflags = ["--html-in-header", "ferric/doc/katex.html"]
 
 [alias]
 # Runs the evaluation suite: ignored tests in ferric/tests/eval_*.rs that are

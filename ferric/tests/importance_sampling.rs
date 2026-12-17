@@ -26,7 +26,7 @@ fn scalar_importance_sampler_uses_user_proposal() {
             }
         }
 
-        fn propose(&mut self, rng: &mut rand::rngs::ThreadRng) -> scalar_importance::Proposal {
+        fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> scalar_importance::Proposal {
             let a = self.proposal_dist.sample(rng);
             let log_prob =
                 <Normal as Distribution<rand::rngs::ThreadRng>>::log_prob(&self.proposal_dist, &a);
@@ -102,7 +102,7 @@ fn indexed_deterministic_observation_filters_user_proposal() {
         }
 
         fn propose(
-            &mut self,
+            &self,
             _rng: &mut rand::rngs::ThreadRng,
         ) -> indexed_deterministic_importance::Proposal {
             let mut proposal = indexed_deterministic_importance::Proposal::new(0.0);
@@ -151,7 +151,7 @@ fn proposed_values_are_used_whenever_a_variable_is_evaluated() {
             ProposeFourColours
         }
 
-        fn propose(&mut self, _rng: &mut rand::rngs::ThreadRng) -> lazy_proposal::Proposal {
+        fn propose(&self, _rng: &mut rand::rngs::ThreadRng) -> lazy_proposal::Proposal {
             let mut proposal = lazy_proposal::Proposal::new(0.0);
             proposal.n = Some(4);
             proposal.colours = vec![Some(true), Some(true), None, Some(true)];

@@ -1,21 +1,24 @@
 [package]
 name = "ferric"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-authors = ["Nimar Arora <nimar.arora@gmail.com>"]
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-description = "A Probablistic Programming Language with a declarative syntax for random variables."
+description = "A Probabilistic Programming Language with a declarative syntax for random variables."
 readme = "../README.md"
 repository = "https://github.com/Ferric-AI/ferric"
-homepage = "https://github.com/Ferric-AI/ferric"
 keywords = ["probabilistic", "programming", "generative", "bayesian", "mcmc"]
 categories = ["mathematics", "science"]
+
+# docs.rs builds the packaged crate, which has no workspace `.cargo/config.toml`,
+# so the KaTeX header that renders the math in the docs is passed here too.
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "doc/katex.html"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-ferric-macros = { path = "../ferric-macros", version = "0.2.1" }
+ferric-macros = { path = "../ferric-macros", version = "0.3.0" }
 rand = "0.8"
 rand_distr = "0.4"
 libm = "0.2"

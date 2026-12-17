@@ -27,6 +27,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut const_new_params = Vec::<TokenStream>::new();
     let mut const_new_inits = Vec::<TokenStream>::new();
     let mut const_model_args = Vec::<TokenStream>::new();
+    let mut shared_fork_inits = Vec::<TokenStream>::new();
     let mut new_checks = Vec::<TokenStream>::new();
 
     // Iterate constants and variables in declaration order, never HashMap
@@ -57,6 +58,8 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         observed_data_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_inits.push(quote! { #const_ident: self.#const_ident.clone(), });
         const_new_params.push(quote! { #const_ident: #ty, });
+        let shared_ty = shared_array_type(&ty);
+        let shared_new = shared_array_new(quote! { #const_ident });
         if konst.dims.is_empty() {
             // A constant may be used only as a size or a range.
             const_world_fields.push(quote! { #[allow(dead_code)] #field_ident: #ty, });
@@ -64,10 +67,15 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         } else {
             // Shared and never modified, so a dependency can hold on to the
             // array while it evaluates random variables, without copying it.
-            const_world_fields.push(quote! { #field_ident: std::sync::Arc<#ty>, });
-            const_new_inits.push(quote! { #field_ident: std::sync::Arc::new(#const_ident), });
+            const_world_fields.push(quote! { #field_ident: #shared_ty, });
+            const_new_inits.push(quote! { #field_ident: #shared_new, });
         }
         const_model_args.push(quote! { self.#const_ident.clone(), });
+        if konst.dims.is_empty() {
+            shared_fork_inits.push(quote! { #field_ident: self.#field_ident.clone(), });
+        } else {
+            shared_fork_inits.push(shared_array_fork(&field_ident));
+        }
     }
 
     for requirement in &ir.size_requirements {
@@ -193,12 +201,24 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             obs_model_fields.push(quote! { pub #obs_ident: #obs_type, });
             observed_data_fields.push(quote! { pub #obs_ident: #obs_type, });
             observed_data_inits.push(quote! { #obs_ident: self.#obs_ident.clone(), });
-            obs_world_fields.push(quote! { #obs_field: #obs_type, });
             obs_new_params.push(quote! { #obs_ident: #obs_type, });
-            obs_new_inits.push(quote! { #obs_field: #obs_ident, });
             obs_model_args.push(quote! { self.#obs_ident.clone(), });
+            if variable.indices.is_empty() {
+                obs_world_fields.push(quote! { #obs_field: #obs_type, });
+                obs_new_inits.push(quote! { #obs_field: #obs_ident, });
+                shared_fork_inits.push(quote! { #obs_field: self.#obs_field.clone(), });
+            } else {
+                // Shared and never modified, like an array constant: a world
+                // reads an observed array without copying it, and the worlds
+                // of a parallel run share one copy.
+                let shared_ty = shared_array_type(&obs_type);
+                let shared_new = shared_array_new(quote! { #obs_ident });
+                obs_world_fields.push(quote! { #obs_field: #shared_ty, });
+                obs_new_inits.push(quote! { #obs_field: #shared_new, });
+                shared_fork_inits.push(shared_array_fork(&obs_field));
+            }
             let matched =
-                observation_matches(variable, quote! { self.#obs_field }, quote! { sampled });
+                observation_matches(variable, observed_value(variable), quote! { sampled });
             rejection_checks.push(quote! {
                 {
                     let sampled = self.#eval_var();
@@ -312,7 +332,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             /// # Example access pattern
             ///
             /// ```text
-            /// for ws in model.weighted_sample_iter().take(n) {
+            /// for ws in model.weighted_sample_iter(-1).take(n) {
             ///     vals.push(ws.sample.my_var as u8 as f64);
             ///     log_weights.push(ws.log_weight);
             /// }
@@ -363,21 +383,32 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             }
 
             /// Trait implemented by model-specific importance proposers.
+            ///
+            /// An importance proposer is a fixed proposal distribution: every
+            /// proposal is drawn independently of the ones before it.  A
+            /// sampler builds exactly one proposer with [`Proposer::new`] and
+            /// never clones it; every proposal, on every worker thread, is
+            /// drawn from that one object.  So [`Proposer::propose`] takes
+            /// `&self`, and a proposer must keep no history: do not change
+            /// it through interior mutability (a `Mutex`, atomics and the
+            /// like).  Parallel samplers share it between threads, so they
+            /// also need it to be `Send + Sync`, which rules out `Cell` and
+            /// `RefCell`.
             pub trait Proposer<R: rand::Rng> {
                 /// Construct the proposer from model constants and observations.
                 fn new(data: &ObservedData) -> Self;
 
-                /// Draw one proposal.  The returned `log_prob` must be the
-                /// joint log probability of all proposed values under the
-                /// proposal distribution.
-                fn propose(&mut self, rng: &mut R) -> Proposal;
+                /// Draw one proposal, independently of any earlier one.  The
+                /// returned `log_prob` must be the joint log probability of
+                /// all proposed values under the proposal distribution.
+                fn propose(&self, rng: &mut R) -> Proposal;
             }
 
             /// Iterator adaptor over [`World`] that yields [`WeightedSample`]s
             /// from user-proposal importance sampling.
             pub struct ImportanceWorld<R, P> {
                 world: World<R>,
-                proposer: P,
+                proposer: std::sync::Arc<P>,
                 trace_remaining: usize,
                 trace_index: usize,
             }
@@ -388,14 +419,14 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 fn next(&mut self) -> Option<Self::Item> {
                     if self.trace_remaining > 0 {
                         let sample = self.world.importance_sample_debug(
-                            &mut self.proposer,
+                            &*self.proposer,
                             self.trace_index,
                         );
                         self.trace_remaining -= 1;
                         self.trace_index += 1;
                         Some(sample)
                     } else {
-                        Some(self.world.importance_sample(&mut self.proposer))
+                        Some(self.world.importance_sample(&*self.proposer))
                     }
                 }
             }
@@ -425,12 +456,25 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             /// stochastic (has a distribution).  Also correct (though less
             /// sample-efficient than rejection sampling) for purely discrete
             /// models.
-            pub fn weighted_sample_iter(&self) -> WeightedWorld<rand::rngs::ThreadRng> {
-                WeightedWorld(World::new(
-                    rand::thread_rng(),
-                    #(#const_model_args)*
-                    #(#obs_model_args)*
-                ))
+            ///
+            /// Samples are drawn on the calling thread; call
+            /// [`ferric::Samples::parallelism`] on the iterator to draw them on
+            /// worker threads, which share the model's constants and observations.
+            pub fn weighted_sample_iter(
+                &self,
+            ) -> ferric::Samples<WeightedWorld<rand::rngs::ThreadRng>> {
+                let shared = self.__ferric_shared_world();
+                ferric::Samples::lazy(move |threads| match threads {
+                    None => ferric::Samples::sequential(WeightedWorld(
+                        shared.__ferric_fork(rand::thread_rng()),
+                    )),
+                    Some(num_threads) => ferric::Samples::parallel(
+                        num_threads,
+                        || shared.__ferric_fork(()),
+                        |world| world.__ferric_fork(rand::thread_rng()),
+                        |world| world.weighted_sample(),
+                    ),
+                })
             }
         }
     } else {
@@ -440,48 +484,56 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let importance_sample_iter_method = quote! {
         /// Returns an iterator of importance-weighted samples using a
         /// user-supplied proposal distribution.
-        pub fn importance_sample_iter<P>(&self) -> ImportanceWorld<rand::rngs::ThreadRng, P>
+        ///
+        /// Samples are drawn on the calling thread; call
+        /// [`ferric::Samples::parallelism`] on the iterator to draw them on
+        /// worker threads, which share the model's constants and observations.
+        /// The sampler builds one proposer with [`Proposer::new`], and every
+        /// thread draws its proposals from that one proposer.
+        pub fn importance_sample_iter<P>(
+            &self,
+        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng>,
+            P: Proposer<rand::rngs::ThreadRng> + Send + Sync + 'static,
         {
-            let observed_data = self.observed_data();
-            let proposer = P::new(&observed_data);
-            ImportanceWorld {
-                world: World::new(
-                    rand::thread_rng(),
-                    #(#const_model_args)*
-                    #(#obs_model_args)*
+            let shared = self.__ferric_shared_world();
+            let proposer = std::sync::Arc::new(P::new(&self.observed_data()));
+            ferric::Samples::lazy(move |threads| match threads {
+                None => ferric::Samples::sequential(ImportanceWorld {
+                    world: shared.__ferric_fork(rand::thread_rng()),
+                    proposer,
+                    trace_remaining: 0,
+                    trace_index: 0,
+                }),
+                Some(num_threads) => ferric::Samples::parallel(
+                    num_threads,
+                    || (shared.__ferric_fork(()), std::sync::Arc::clone(&proposer)),
+                    |(world, proposer)| (world.__ferric_fork(rand::thread_rng()), proposer),
+                    |(world, proposer)| world.importance_sample(&**proposer),
                 ),
-                proposer,
-                trace_remaining: 0,
-                trace_index: 0,
-            }
+            })
         }
 
         /// Alias for [`Model::importance_sample_iter`].
-        pub fn importance_sampler<P>(&self) -> ImportanceWorld<rand::rngs::ThreadRng, P>
+        pub fn importance_sampler<P>(
+            &self,
+        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng>,
+            P: Proposer<rand::rngs::ThreadRng> + Send + Sync + 'static,
         {
             self.importance_sample_iter::<P>()
         }
 
-        /// Returns an importance-sampling iterator that prints a detailed
-        /// trace for the first `samples_to_trace` worlds.
-        ///
-        /// The trace includes the full proposal object, the model-prior
-        /// log-probability terms for proposed values, observed likelihood
-        /// terms, sampled stochastic values, and final log weight.  After the
-        /// traced prefix, the iterator continues without printing.
-        pub fn importance_sample_iter_debug<P>(
+        /// A sequential importance sampler that traces its first
+        /// `samples_to_trace` worlds.
+        fn __ferric_importance_world<P>(
             &self,
             samples_to_trace: usize,
         ) -> ImportanceWorld<rand::rngs::ThreadRng, P>
         where
             P: Proposer<rand::rngs::ThreadRng>,
         {
-            let observed_data = self.observed_data();
-            let proposer = P::new(&observed_data);
+            let proposer = std::sync::Arc::new(P::new(&self.observed_data()));
             ImportanceWorld {
                 world: World::new(
                     rand::thread_rng(),
@@ -494,11 +546,29 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             }
         }
 
+        /// Returns an importance-sampling iterator that prints a detailed
+        /// trace for the first `samples_to_trace` worlds.
+        ///
+        /// The trace includes the full proposal object, the model-prior
+        /// log-probability terms for proposed values, observed likelihood
+        /// terms, sampled stochastic values, and final log weight.  After the
+        /// traced prefix, the iterator continues without printing.  It
+        /// samples on the calling thread only, so the traces come in order.
+        pub fn importance_sample_iter_debug<P>(
+            &self,
+            samples_to_trace: usize,
+        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
+        where
+            P: Proposer<rand::rngs::ThreadRng>,
+        {
+            ferric::Samples::sequential(self.__ferric_importance_world::<P>(samples_to_trace))
+        }
+
         /// Alias for [`Model::importance_sample_iter_debug`].
         pub fn importance_sampler_debug<P>(
             &self,
             samples_to_trace: usize,
-        ) -> ImportanceWorld<rand::rngs::ThreadRng, P>
+        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
         where
             P: Proposer<rand::rngs::ThreadRng>,
         {
@@ -538,7 +608,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let importance_sample_method = quote! {
         /// Draw one importance-weighted sample from a user-supplied
         /// proposal distribution.
-        pub fn importance_sample<P>(&mut self, proposer: &mut P) -> WeightedSample
+        pub fn importance_sample<P>(&mut self, proposer: &P) -> WeightedSample
         where
             P: Proposer<R>,
         {
@@ -563,7 +633,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         /// [`World::importance_sample`] for normal sampling.
         pub fn importance_sample_debug<P>(
             &mut self,
-            proposer: &mut P,
+            proposer: &P,
             trace_index: usize,
         ) -> WeightedSample
         where
@@ -640,9 +710,31 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 /// zero and this iterator will loop forever.  Use
                 /// [`Model::weighted_sample_iter`] for models with continuous
                 /// observations.
-                pub fn sample_iter(&self) -> World<rand::rngs::ThreadRng> {
+                ///
+                /// Samples are drawn on the calling thread; call
+                /// [`ferric::Samples::parallelism`] on the iterator to draw them on
+                /// worker threads, which share the model's constants and observations.
+                pub fn sample_iter(&self) -> ferric::Samples<World<rand::rngs::ThreadRng>> {
+                    let shared = self.__ferric_shared_world();
+                    ferric::Samples::lazy(move |threads| match threads {
+                        None => ferric::Samples::sequential(
+                            shared.__ferric_fork(rand::thread_rng()),
+                        ),
+                        Some(num_threads) => ferric::Samples::parallel(
+                            num_threads,
+                            || shared.__ferric_fork(()),
+                            |world| world.__ferric_fork(rand::thread_rng()),
+                            |world| world.sample(),
+                        ),
+                    })
+                }
+
+                /// A world without a random number generator that holds the
+                /// model's constants and observations, for parallel runs to
+                /// fork.
+                fn __ferric_shared_world(&self) -> World<()> {
                     World::new(
-                        rand::thread_rng(),
+                        (),
                         #(#const_model_args)*
                         #(#obs_model_args)*
                     )
@@ -686,8 +778,7 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 }
             }
 
-            #[allow(unused_parens)]
-            impl<R: rand::Rng> World<R> {
+            impl<R> World<R> {
                 #[allow(clippy::too_many_arguments)]
                 pub fn new(rng: R, #(#const_new_params)* #(#obs_new_params)*) -> World<R> {
                     #(#new_checks)*
@@ -701,6 +792,25 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                         #(#obs_new_inits)*
                     }
                 }
+
+                /// A fresh world with random number generator `rng` that
+                /// shares this world's constants and observations: array
+                /// constants and observed arrays are shared, not copied.
+                #[doc(hidden)]
+                pub fn __ferric_fork<R2>(&self, rng: R2) -> World<R2> {
+                    World {
+                        rng,
+                        __ferric_proposal: None,
+                        __ferric_use_observations: false,
+                        #(#shared_fork_inits)*
+                        #(#var_inits)*
+                        #(#bound_log_cum_inits)*
+                    }
+                }
+            }
+
+            #[allow(unused_parens)]
+            impl<R: rand::Rng> World<R> {
 
                 pub fn reset(&mut self) {
                     self.__ferric_proposal = None;
@@ -789,6 +899,26 @@ fn cache_type(base: &Type, dims: usize) -> TokenStream {
         ty = quote! { Vec<#ty> };
     }
     ty
+}
+
+/// The type of a world's handle on an array constant or observed array.
+///
+/// The array is shared by every world of a parallel run, but each world has
+/// its own outer `Arc`.  A dependency clones the handle every time it reads
+/// the array, and cloning an `Arc` bumps its count, so with one shared
+/// count every read on every thread would bump the same cache line.
+fn shared_array_type(ty: &TokenStream) -> TokenStream {
+    quote! { std::sync::Arc<std::sync::Arc<#ty>> }
+}
+
+/// A new world's handle on the array `value`.
+fn shared_array_new(value: TokenStream) -> TokenStream {
+    quote! { std::sync::Arc::new(std::sync::Arc::new(#value)) }
+}
+
+/// A forked world's handle on the same array as this world's `field`.
+fn shared_array_fork(field: &Ident) -> TokenStream {
+    quote! { #field: std::sync::Arc::new(std::sync::Arc::clone(&self.#field)), }
 }
 
 fn const_field_ident(konst: &ConstantIR) -> Ident {
@@ -1268,7 +1398,7 @@ fn trace_det_observation_check(variable: &VariableIR) -> TokenStream {
     let eval_var = format_ident!("eval_{}", variable.var_ident);
     let obs_field = format_ident!("obs_{}", variable.var_ident);
     let label = variable.var_ident.to_string();
-    let matched = observation_matches(variable, quote! { self.#obs_field }, quote! { sampled });
+    let matched = observation_matches(variable, observed_value(variable), quote! { sampled });
     quote! {
         {
             let sampled = self.#eval_var();
@@ -1284,6 +1414,18 @@ fn trace_det_observation_check(variable: &VariableIR) -> TokenStream {
                 log_weight = f64::NEG_INFINITY;
             }
         }
+    }
+}
+
+/// The observed value of `variable` in a world: indexed observations are held
+/// behind two `Arc`s (see `shared_array_type`), which `ferric::MaskedEq` and
+/// its kin do not see through.
+fn observed_value(variable: &VariableIR) -> TokenStream {
+    let obs_field = format_ident!("obs_{}", variable.var_ident);
+    if variable.indices.is_empty() {
+        quote! { self.#obs_field }
+    } else {
+        quote! { (**self.#obs_field) }
     }
 }
 
@@ -2501,7 +2643,7 @@ fn replace(
                         quote! { self.#const_ident }
                     } else {
                         let handle = array_handle_ident(konst);
-                        quote! { (*#handle) }
+                        quote! { (**#handle) }
                     };
                     // An array constant is indexed like a random variable:
                     // `xs[i, j]`, with indices of any integer type.

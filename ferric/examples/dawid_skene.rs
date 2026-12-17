@@ -502,7 +502,7 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
         }
     }
 
-    fn propose(&mut self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
+    fn propose(&self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
         let k = self.hyper.num_classes;
         let mut log_prob = 0.0;
 
@@ -657,7 +657,7 @@ pub fn run_likelihood_weighting(dataset: &Dataset, num_samples: usize) -> Run {
 }
 
 /// Importance sampling with proposer `P`.
-pub fn run_importance_sampling<P: dawid_skene::Proposer<ThreadRng>>(
+pub fn run_importance_sampling<P: dawid_skene::Proposer<ThreadRng> + Send + Sync + 'static>(
     dataset: &Dataset,
     num_samples: usize,
 ) -> Run {
@@ -859,25 +859,30 @@ fn summarize(
     }
 }
 
-/// Posterior summaries, ESS and average weight from likelihood weighting.
+/// Posterior summaries, ESS and average weight from likelihood weighting,
+/// drawn on every core.
 pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> SamplerCheck {
     let samples = dataset
         .model()
         .weighted_sample_iter()
+        .parallelism(0)
         .take(num_samples)
         .map(|ws| (ws.sample.true_label, ws.sample.prevalence, ws.log_weight));
     summarize(dataset.hyper.num_classes, samples)
 }
 
 /// Posterior summaries, ESS and average weight from importance sampling with
-/// proposer `P`.
-pub fn importance_sampling_posterior<P: dawid_skene::Proposer<ThreadRng>>(
+/// proposer `P`, drawn on every core.
+pub fn importance_sampling_posterior<
+    P: dawid_skene::Proposer<ThreadRng> + Send + Sync + 'static,
+>(
     dataset: &Dataset,
     num_samples: usize,
 ) -> SamplerCheck {
     let samples = dataset
         .model()
         .importance_sampler::<P>()
+        .parallelism(0)
         .take(num_samples)
         .map(|ws| (ws.sample.true_label, ws.sample.prevalence, ws.log_weight));
     summarize(dataset.hyper.num_classes, samples)
@@ -1358,11 +1363,16 @@ pub fn evaluate_and_write(
 
 fn main() {
     let hyper = Hyperparameters::default();
+    // `cargo test` runs every example unoptimized to check that it works.
+    // Unoptimized, the full run below takes minutes, so that check gets a
+    // much smaller one.  Run with --release for the numbers.
+    let smoke_test = cfg!(debug_assertions);
 
-    // Small enough to enumerate: check both samplers against the exact
-    // posterior, and their average weight against the exact p(labels).
+    // Small enough to enumerate: check both samplers, on every core, against
+    // the exact posterior, and their average weight against the exact
+    // p(labels).
     let small = simulate(7, hyper, 4, 10, 3);
-    let num_samples = 100_000;
+    let num_samples = if smoke_test { 2_000 } else { 100_000 };
     let exact = exact_posterior(&small);
     println!(
         "Exact check: {} items, {} labels, {num_samples} samples",
@@ -1389,12 +1399,14 @@ fn main() {
     }
 
     // A quick version of the evaluation suite's run (which uses 100 data
-    // sets): 10 simulated data sets of 100 items with 3 labels each.
+    // sets): 10 simulated data sets of 100 items with 3 labels each.  It
+    // samples on one thread, so its timings compare with Dawid-Skene EM's.
     println!();
+    let (num_seeds, num_samples) = if smoke_test { (2, 300) } else { (10, 10_000) };
     evaluate_and_write(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/eval"),
-        10,
-        10_000,
+        num_seeds,
+        num_samples,
         10,
         100,
         3,

@@ -1,0 +1,14 @@
+error[E0594]: cannot assign to `self.last`, which is behind a `&` reference
+  --> tests/ui/proposer_err_01.rs:28:9
+   |
+28 |         self.last = !self.last;
+   |         ^^^^^^^^^^^^^^^^^^^^^^ `self` is a `&` reference, so it cannot be written to
+   |
+help: consider changing this to be a mutable reference in the `impl` method and the `trait` definition
+   |
+ 7 + &mut self
+ 8 |
+...
+17 |
+18 ~     fn propose(&mut self, _rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+   |

@@ -215,7 +215,7 @@ impl urn::Proposer<R> for ProposeCountAndCells {
         ProposeCountAndCells
     }
 
-    fn propose(&mut self, rng: &mut R) -> urn::Proposal {
+    fn propose(&self, rng: &mut R) -> urn::Proposal {
         let n = rng.gen_range(0..=MAX);
         let mut log_prob = -((MAX + 1) as f64).ln();
         let mut cells = Vec::new();
@@ -250,7 +250,7 @@ impl urn::Proposer<R> for ProposeDrawsFromEmptyUrn {
         ProposeDrawsFromEmptyUrn
     }
 
-    fn propose(&mut self, _rng: &mut R) -> urn::Proposal {
+    fn propose(&self, _rng: &mut R) -> urn::Proposal {
         let mut proposal = urn::Proposal::new(0.0);
         proposal.n = Some(0);
         proposal.draw = vec![Some(0); OBS.len()];
@@ -277,7 +277,7 @@ impl urn::Proposer<R> for ProposeTooManyCells {
         ProposeTooManyCells
     }
 
-    fn propose(&mut self, _rng: &mut R) -> urn::Proposal {
+    fn propose(&self, _rng: &mut R) -> urn::Proposal {
         let mut proposal = urn::Proposal::new(0.0);
         proposal.n = Some(1);
         proposal.true_blue = vec![Some(true); 3];
@@ -590,7 +590,7 @@ impl boxed::Proposer<R> for ProposeHasBox {
         ProposeHasBox
     }
 
-    fn propose(&mut self, rng: &mut R) -> boxed::Proposal {
+    fn propose(&self, rng: &mut R) -> boxed::Proposal {
         let mut proposal = boxed::Proposal::new(0.5f64.ln());
         proposal.has_box = Some(rng.gen_bool(0.5));
         proposal
@@ -605,7 +605,7 @@ impl boxed_prior::Proposer<R> for ProposeItemsWithoutBox {
         ProposeItemsWithoutBox
     }
 
-    fn propose(&mut self, _rng: &mut R) -> boxed_prior::Proposal {
+    fn propose(&self, _rng: &mut R) -> boxed_prior::Proposal {
         let mut proposal = boxed_prior::Proposal::new(0.0);
         proposal.has_box = Some(false);
         proposal.item = vec![Some(true)];
