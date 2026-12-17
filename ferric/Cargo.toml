@@ -7,7 +7,6 @@ license = "MIT OR Apache-2.0"
 description = "A Probabilistic Programming Language with a declarative syntax for random variables."
 readme = "../README.md"
 repository = "https://github.com/Ferric-AI/ferric"
-homepage = "https://github.com/Ferric-AI/ferric"
 keywords = ["probabilistic", "programming", "generative", "bayesian", "mcmc"]
 categories = ["mathematics", "science"]
 
