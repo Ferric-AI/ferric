@@ -10,6 +10,11 @@ repository = "https://github.com/Ferric-AI/ferric"
 keywords = ["probabilistic", "programming", "generative", "bayesian", "mcmc"]
 categories = ["mathematics", "science"]
 
+# docs.rs builds the packaged crate, which has no workspace `.cargo/config.toml`,
+# so the KaTeX header that renders the math in the docs is passed here too.
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "doc/katex.html"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
@@ -23,8 +28,3 @@ nalgebra = "0.33"
 ferric = {path="../ferric"}
 trybuild = "1.0"
 nalgebra = "0.33"
-
-# docs.rs builds the packaged crate, which has no workspace `.cargo/config.toml`,
-# so the KaTeX header that renders the math in the docs is passed here too.
-[package.metadata.docs.rs]
-rustdoc-args = ["--html-in-header", "doc/katex.html"]
