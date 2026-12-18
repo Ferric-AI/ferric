@@ -179,8 +179,10 @@ git push origin --tags
 Pushing the tag runs `.github/workflows/python-release.yml`, which builds
 `ferric-ppl` and `ferric-ppl-offline` and publishes them to PyPI with trusted
 publishing. Before the first release, add this repository and workflow as a
-trusted publisher for both PyPI projects, with the environment `pypi`, and
-create that environment in the repository settings.
+trusted publisher for both PyPI projects, with the environment `pypi` for
+`ferric-ppl` and `pypi-offline` for `ferric-ppl-offline` (PyPI accepts each
+repository, workflow and environment for only one pending project), and
+create both environments in the repository settings.
 
 **7. Post-release housekeeping:**
 
