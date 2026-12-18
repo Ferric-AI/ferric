@@ -19,17 +19,17 @@ fn scalar_importance_sampler_uses_user_proposal() {
         proposal_dist: Normal,
     }
 
-    impl scalar_importance::Proposer<rand::rngs::ThreadRng> for ProposalFromObservation {
+    impl scalar_importance::Proposer<ferric::SampleRng> for ProposalFromObservation {
         fn new(data: &scalar_importance::ObservedData) -> Self {
             Self {
                 proposal_dist: Normal::new(data.b / 5.0, 4.0).unwrap(),
             }
         }
 
-        fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> scalar_importance::Proposal {
+        fn propose(&self, rng: &mut ferric::SampleRng) -> scalar_importance::Proposal {
             let a = self.proposal_dist.sample(rng);
             let log_prob =
-                <Normal as Distribution<rand::rngs::ThreadRng>>::log_prob(&self.proposal_dist, &a);
+                <Normal as Distribution<ferric::SampleRng>>::log_prob(&self.proposal_dist, &a);
             let mut proposal = scalar_importance::Proposal::new(log_prob);
             proposal.a = Some(a);
             proposal
@@ -90,7 +90,7 @@ fn indexed_deterministic_observation_filters_user_proposal() {
         proposal: Vec<Option<bool>>,
     }
 
-    impl indexed_deterministic_importance::Proposer<rand::rngs::ThreadRng> for MatchingProposal {
+    impl indexed_deterministic_importance::Proposer<ferric::SampleRng> for MatchingProposal {
         fn new(data: &indexed_deterministic_importance::ObservedData) -> Self {
             Self {
                 proposal: data
@@ -103,7 +103,7 @@ fn indexed_deterministic_observation_filters_user_proposal() {
 
         fn propose(
             &self,
-            _rng: &mut rand::rngs::ThreadRng,
+            _rng: &mut ferric::SampleRng,
         ) -> indexed_deterministic_importance::Proposal {
             let mut proposal = indexed_deterministic_importance::Proposal::new(0.0);
             proposal.latent = self.proposal.clone();
@@ -146,12 +146,12 @@ fn proposed_values_are_used_whenever_a_variable_is_evaluated() {
     // is evaluated first; the unproposed colour is drawn from its prior.
     struct ProposeFourColours;
 
-    impl lazy_proposal::Proposer<rand::rngs::ThreadRng> for ProposeFourColours {
+    impl lazy_proposal::Proposer<ferric::SampleRng> for ProposeFourColours {
         fn new(_data: &lazy_proposal::ObservedData) -> Self {
             ProposeFourColours
         }
 
-        fn propose(&self, _rng: &mut rand::rngs::ThreadRng) -> lazy_proposal::Proposal {
+        fn propose(&self, _rng: &mut ferric::SampleRng) -> lazy_proposal::Proposal {
             let mut proposal = lazy_proposal::Proposal::new(0.0);
             proposal.n = Some(4);
             proposal.colours = vec![Some(true), Some(true), None, Some(true)];

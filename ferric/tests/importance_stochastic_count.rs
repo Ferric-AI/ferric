@@ -29,7 +29,7 @@ make_model! {
     query n;
 }
 
-type R = rand::rngs::ThreadRng;
+type R = ferric::SampleRng;
 
 const MAX: u64 = 4;
 const OBS: [bool; 3] = [true, true, false];

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ferric-ppl-offline"
+version = "0.3.0"
+description = "The Rust crates ferric-ppl compiles models with, so that it needs no network access."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "The Ferric AI Project Developers" }]
+
+[project.urls]
+Homepage = "https://github.com/Ferric-AI/ferric"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ferric_offline"]
+exclude = ["src/ferric_offline/vendor"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/ferric_offline", "hatch_build.py", "README.md"]
+exclude = ["src/ferric_offline/vendor"]
+
+# Runs `cargo vendor` for every crate ferric-ppl's models need.
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"

@@ -77,9 +77,10 @@
 // constant and observed variable.
 #![allow(clippy::too_many_arguments)]
 
+use ferric::SampleRng;
 use ferric::distributions::{Categorical, Dirichlet, Distribution};
 use ferric::make_model;
-use rand::rngs::{StdRng, ThreadRng};
+use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::time::Instant;
 
@@ -477,7 +478,7 @@ pub struct DawidSkeneProposer {
     initial_counts: Counts,
 }
 
-impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
+impl dawid_skene::Proposer<SampleRng> for DawidSkeneProposer {
     fn new(data: &dawid_skene::ObservedData) -> Self {
         let hyper = Hyperparameters {
             num_classes: data.num_classes as usize,
@@ -502,7 +503,7 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
         }
     }
 
-    fn propose(&self, rng: &mut ThreadRng) -> dawid_skene::Proposal {
+    fn propose(&self, rng: &mut SampleRng) -> dawid_skene::Proposal {
         let k = self.hyper.num_classes;
         let mut log_prob = 0.0;
 
@@ -512,7 +513,7 @@ impl dawid_skene::Proposer<ThreadRng> for DawidSkeneProposer {
             counts.add_item(weights, item_labels, -1.0);
             let dist = Categorical::new(softmax(counts.item_log_probs(item_labels))).unwrap();
             let class = dist.sample(rng);
-            log_prob += <Categorical as Distribution<ThreadRng>>::log_prob(&dist, &class);
+            log_prob += <Categorical as Distribution<SampleRng>>::log_prob(&dist, &class);
             counts.add_item(&one_hot(k, class), item_labels, 1.0);
             true_label.push(class);
         }
@@ -657,7 +658,7 @@ pub fn run_likelihood_weighting(dataset: &Dataset, num_samples: usize) -> Run {
 }
 
 /// Importance sampling with proposer `P`.
-pub fn run_importance_sampling<P: dawid_skene::Proposer<ThreadRng> + Send + Sync + 'static>(
+pub fn run_importance_sampling<P: dawid_skene::Proposer<SampleRng> + Send + Sync + 'static>(
     dataset: &Dataset,
     num_samples: usize,
 ) -> Run {
@@ -874,7 +875,7 @@ pub fn likelihood_weighting_posterior(dataset: &Dataset, num_samples: usize) -> 
 /// Posterior summaries, ESS and average weight from importance sampling with
 /// proposer `P`, drawn on every core.
 pub fn importance_sampling_posterior<
-    P: dawid_skene::Proposer<ThreadRng> + Send + Sync + 'static,
+    P: dawid_skene::Proposer<SampleRng> + Send + Sync + 'static,
 >(
     dataset: &Dataset,
     num_samples: usize,

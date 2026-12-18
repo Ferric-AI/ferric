@@ -1,0 +1,18 @@
+[package]
+name = "ferric-pyo3"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Support code for the Python bindings that ferric-ppl generates for each model."
+publish = false
+
+# Not a member of the repository's Cargo workspace: building it needs a Python
+# interpreter, which the Rust CI jobs do not set up.  The ferric-ppl package
+# builds it as a dependency of each model's bindings.
+[workspace]
+
+[dependencies]
+ferric = { path = "../../ferric" }
+nalgebra = "0.33"
+pyo3 = "0.30"

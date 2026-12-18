@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ferric-ppl"
+dynamic = ["version"]
+description = "Ferric probabilistic models from Python: write a model in Rust, sample from it into pandas."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "The Ferric AI Project Developers" }]
+keywords = ["probabilistic programming", "bayesian", "importance sampling", "rust"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Intended Audience :: Science/Research",
+]
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "filelock>=3.12",
+]
+
+[project.optional-dependencies]
+arviz = ["arviz>=0.20"]
+offline = ["ferric-ppl-offline==0.3.0"]
+
+[project.urls]
+Homepage = "https://github.com/Ferric-AI/ferric"
+Source = "https://github.com/Ferric-AI/ferric"
+Issues = "https://github.com/Ferric-AI/ferric/issues"
+
+[tool.hatch.version]
+path = "src/ferric/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ferric"]
+exclude = ["src/ferric/_vendor"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/ferric", "tests", "tools", "hatch_build.py", "README.md"]
+exclude = ["src/ferric/_vendor"]
+
+# Adds the Rust crates (ferric, ferric-macros, ferric-pyo3) and a Cargo.lock.
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

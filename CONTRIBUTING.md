@@ -38,6 +38,29 @@ cargo eval
 
 `cargo eval` is an alias defined in `.cargo/config.toml`.
 
+### The Python package
+
+The `ferric-ppl` package lives in `python/`. Its support crate,
+`python/ferric-pyo3`, is a separate Cargo workspace, so the root `cargo test`
+neither builds it nor needs Python. To work on the package, use a virtual
+environment with an editable install, which compiles models against the crates
+in this checkout:
+
+```bash
+cd python
+python3 -m venv .venv            # Python 3.11 or later
+.venv/bin/pip install -e ".[arviz]" pytest
+.venv/bin/pytest -q
+cargo test --lib --manifest-path ferric-pyo3/Cargo.toml
+```
+
+The tests compile models, which takes about half a minute the first time.
+Set `FERRIC_CACHE_DIR` to a fixed directory to keep the compiled crates between
+runs. To check the packages as users get them, build the wheels with
+`python -m build python` and `python -m build python/offline`, install them in
+a fresh environment, and run pytest from outside the checkout. CI does both;
+see `.github/workflows/python.yml`.
+
 ## 4. Generating Coverage Reports
 
 View in browser (HTML):
@@ -88,6 +111,11 @@ Ferric uses two crates:
 - **`ferric`** — the runtime library: distributions, sampling utilities, and the
   re-exported `make_model!` macro.
 
+The Python package adds a third crate, **`python/ferric-pyo3`**, which holds
+the PyO3 code the generated bindings use. It is not published to crates.io;
+the `ferric-ppl` wheel carries its source along with `ferric` and
+`ferric-macros`.
+
 ## 8. Publishing to crates.io
 
 Follow this sequence to publish both crates:
@@ -106,6 +134,12 @@ also pins the version:
 ```toml
 ferric-macros = { path = "../ferric-macros", version = "0.1.4" }
 ```
+
+Set the same version for the Python packages: `__version__` in
+`python/src/ferric/__init__.py` and `python/offline/src/ferric_offline/__init__.py`,
+`version` in `python/offline/pyproject.toml`, and the `ferric-ppl-offline==`
+pin in `python/pyproject.toml`. The Python release workflow refuses a tag that
+does not match all of them.
 
 **3. Authenticate with crates.io:**
 
@@ -141,6 +175,12 @@ git tag -a v0.1.4 -m "Release v0.1.4"
 git push origin HEAD
 git push origin --tags
 ```
+
+Pushing the tag runs `.github/workflows/python-release.yml`, which builds
+`ferric-ppl` and `ferric-ppl-offline` and publishes them to PyPI with trusted
+publishing. Before the first release, add this repository and workflow as a
+trusted publisher for both PyPI projects, with the environment `pypi`, and
+create that environment in the repository settings.
 
 **7. Post-release housekeeping:**
 
