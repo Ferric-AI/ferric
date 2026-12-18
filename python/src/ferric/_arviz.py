@@ -145,4 +145,7 @@ def to_arviz(df: pd.DataFrame, num_draws: int | None = None, seed: int | None = 
     major = int(str(az.__version__).split(".")[0])
     if major >= 1:
         return az.from_dict({"posterior": posterior}, attrs={"posterior": attrs})
-    return az.from_dict(posterior=posterior, attrs=attrs)
+    # ArviZ 0.x's from_dict does not put `attrs` on the posterior group.
+    data = az.from_dict(posterior=posterior)
+    data.posterior.attrs.update(attrs)
+    return data
