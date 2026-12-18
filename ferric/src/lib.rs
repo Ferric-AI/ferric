@@ -384,11 +384,31 @@ pub mod core;
 pub mod distributions;
 
 // re-export FeOption and its variants for generated code
-pub use self::core::Samples;
+pub use self::core::{
+    Describe, FieldInfo, FieldRole, IndexBound, ModelInfo, ScalarKind, Size, TypeDesc,
+};
+#[doc(hidden)]
+pub use self::core::{DescribeKnown, DescribeOpaque, DescribeProbe};
 #[doc(hidden)]
 pub use self::core::{FeOption, InRange, check_range};
+pub use self::core::{SampleRng, Samples};
+#[doc(hidden)]
+pub use self::core::{SamplerStart, sample_rng, start_sample};
 #[doc(hidden)]
 pub use FeOption::{Known, Null, Unknown};
+
+/// Writes one line of an importance-sampling trace, ignoring write errors:
+/// a trace is a diagnostic, and failing to write it must not stop sampling.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __trace {
+    ($out:expr) => {{
+        let _ = ::std::writeln!($out);
+    }};
+    ($out:expr, $($arg:tt)*) => {{
+        let _ = ::std::writeln!($out, $($arg)*);
+    }};
+}
 
 /// Mask-aware equality for generated observation checks.
 ///

@@ -187,32 +187,22 @@ fn solve_pair(left: (f64, f64), right: (f64, f64)) -> (f64, f64) {
     (alpha, beta)
 }
 
-fn sample_normal(
-    rng: &mut rand::rngs::ThreadRng,
-    mean: f64,
-    std_dev: f64,
-    log_prob: &mut f64,
-) -> f64 {
+fn sample_normal(rng: &mut ferric::SampleRng, mean: f64, std_dev: f64, log_prob: &mut f64) -> f64 {
     let dist = Normal::new(mean, std_dev).unwrap();
     let x = dist.sample(rng);
-    *log_prob += <Normal as Distribution<rand::rngs::ThreadRng>>::log_prob(&dist, &x);
+    *log_prob += <Normal as Distribution<ferric::SampleRng>>::log_prob(&dist, &x);
     x
 }
 
-fn sample_gamma(
-    rng: &mut rand::rngs::ThreadRng,
-    shape: f64,
-    scale: f64,
-    log_prob: &mut f64,
-) -> f64 {
+fn sample_gamma(rng: &mut ferric::SampleRng, shape: f64, scale: f64, log_prob: &mut f64) -> f64 {
     let dist = Gamma::new(shape, scale).unwrap();
     let x = dist.sample(rng);
-    *log_prob += <Gamma as Distribution<rand::rngs::ThreadRng>>::log_prob(&dist, &x);
+    *log_prob += <Gamma as Distribution<ferric::SampleRng>>::log_prob(&dist, &x);
     x
 }
 
 fn sample_population_parameters(
-    rng: &mut rand::rngs::ThreadRng,
+    rng: &mut ferric::SampleRng,
     values: &[f64],
     log_prob: &mut f64,
 ) -> (f64, f64) {
@@ -240,7 +230,7 @@ fn sample_population_parameters(
     (population_mean, precision)
 }
 
-impl rats::Proposer<rand::rngs::ThreadRng> for RatsProposer {
+impl rats::Proposer<ferric::SampleRng> for RatsProposer {
     fn new(data: &rats::ObservedData) -> Self {
         let xs = (0..data.num_times)
             .map(|time| age(time) - data.xbar)
@@ -282,7 +272,7 @@ impl rats::Proposer<rand::rngs::ThreadRng> for RatsProposer {
         Self { rats }
     }
 
-    fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> rats::Proposal {
+    fn propose(&self, rng: &mut ferric::SampleRng) -> rats::Proposal {
         let mut log_prob = 0.0;
         let mut proposed_alphas = Vec::new();
         let mut proposed_betas = Vec::new();

@@ -52,17 +52,17 @@ fn weighted_prob_fair(samples: &[coin::WeightedSample]) -> f64 {
 /// must correct for the proposal.
 struct SkewedProposer;
 
-impl coin::Proposer<rand::rngs::ThreadRng> for SkewedProposer {
+impl coin::Proposer<ferric::SampleRng> for SkewedProposer {
     fn new(_data: &coin::ObservedData) -> Self {
         SkewedProposer
     }
 
-    fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+    fn propose(&self, rng: &mut ferric::SampleRng) -> coin::Proposal {
         let dist = Bernoulli::new(0.3).unwrap();
         let fair = dist.sample(rng);
-        let mut proposal = coin::Proposal::new(<Bernoulli as Distribution<
-            rand::rngs::ThreadRng,
-        >>::log_prob(&dist, &fair));
+        let mut proposal = coin::Proposal::new(
+            <Bernoulli as Distribution<ferric::SampleRng>>::log_prob(&dist, &fair),
+        );
         proposal.fair = Some(fair);
         proposal
     }
@@ -153,12 +153,12 @@ fn every_worker_thread_shares_one_proposer() {
     struct CountedProposer;
     static BUILT: AtomicUsize = AtomicUsize::new(0);
     static USED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    impl coin::Proposer<rand::rngs::ThreadRng> for CountedProposer {
+    impl coin::Proposer<ferric::SampleRng> for CountedProposer {
         fn new(_data: &coin::ObservedData) -> Self {
             BUILT.fetch_add(1, Ordering::SeqCst);
             CountedProposer
         }
-        fn propose(&self, _rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+        fn propose(&self, _rng: &mut ferric::SampleRng) -> coin::Proposal {
             USED.lock().unwrap().push(self as *const Self as usize);
             coin::Proposal::new(0.0)
         }
@@ -250,4 +250,132 @@ fn parallel_runs_share_constants_among_threads() {
         sequential,
         "eight worker threads share it"
     );
+}
+
+/// A weighted sample as plain values, for comparing runs.
+fn key(sample: &coin::WeightedSample) -> (bool, u64) {
+    (sample.sample.fair, sample.log_weight.to_bits())
+}
+
+/// The same seed gives the same samples in the same order, on the calling
+/// thread or on any number of worker threads.
+#[test]
+fn a_seed_reproduces_rejection_samples() {
+    let model = model();
+    let run = |threads: Option<usize>| -> Vec<bool> {
+        let samples = model.sample_iter().seed(11);
+        let samples = match threads {
+            Some(n) => samples.parallelism(n),
+            None => samples,
+        };
+        samples.take(300).map(|s| s.fair).collect()
+    };
+    let sequential = run(None);
+    assert_eq!(run(None), sequential);
+    assert_eq!(run(Some(1)), sequential);
+    assert_eq!(run(Some(4)), sequential);
+}
+
+#[test]
+fn a_seed_reproduces_weighted_samples() {
+    let model = model();
+    let run = |threads: Option<usize>| -> Vec<(bool, u64)> {
+        let samples = model.weighted_sample_iter().seed(12);
+        let samples = match threads {
+            Some(n) => samples.parallelism(n),
+            None => samples,
+        };
+        samples.take(300).map(|s| key(&s)).collect()
+    };
+    let sequential = run(None);
+    assert_eq!(run(Some(3)), sequential);
+    assert_eq!(run(Some(8)), sequential);
+    let other: Vec<_> = model
+        .weighted_sample_iter()
+        .seed(13)
+        .take(300)
+        .map(|s| key(&s))
+        .collect();
+    assert_ne!(other, sequential, "another seed gives other samples");
+}
+
+#[test]
+fn a_seed_reproduces_importance_samples() {
+    let model = model();
+    let run = |threads: Option<usize>| -> Vec<(bool, u64)> {
+        let samples = model.importance_sampler::<SkewedProposer>().seed(14);
+        let samples = match threads {
+            Some(n) => samples.parallelism(n),
+            None => samples,
+        };
+        samples.take(300).map(|s| key(&s)).collect()
+    };
+    let sequential = run(None);
+    assert_eq!(run(Some(4)), sequential);
+}
+
+/// Unseeded samplers pick a seed of their own each time.
+#[test]
+fn unseeded_samplers_differ_between_runs() {
+    let model = model();
+    let run = || -> Vec<(bool, u64)> {
+        model
+            .weighted_sample_iter()
+            .take(64)
+            .map(|s| key(&s))
+            .collect()
+    };
+    assert_ne!(run(), run());
+}
+
+/// Tracing a sample does not change it, and the trace goes to the writer.
+#[test]
+fn the_debug_sampler_writes_its_trace_and_draws_the_same_samples() {
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let model = model();
+    let out = Shared::default();
+    let traced: Vec<_> = model
+        .importance_sample_iter_debug_to::<SkewedProposer, _>(2, out.clone())
+        .seed(15)
+        .take(5)
+        .map(|s| key(&s))
+        .collect();
+    let plain: Vec<_> = model
+        .importance_sampler::<SkewedProposer>()
+        .seed(15)
+        .take(5)
+        .map(|s| key(&s))
+        .collect();
+    assert_eq!(traced, plain);
+
+    let trace = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        trace.contains("Ferric importance sample trace #0"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("Ferric importance sample trace #1"),
+        "{trace}"
+    );
+    assert!(!trace.contains("trace #2"), "only two samples are traced");
+    assert!(trace.contains("final log_weight"), "{trace}");
+}
+
+#[test]
+#[should_panic(expected = "before any sample is taken")]
+fn parallelism_on_the_debug_sampler_to_a_writer_panics() {
+    let _ = model()
+        .importance_sample_iter_debug_to::<SkewedProposer, _>(1, std::io::sink())
+        .parallelism(2);
 }

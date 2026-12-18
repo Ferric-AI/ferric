@@ -13,12 +13,12 @@ make_model! {
     observe flip; query fair;
 }
 
-impl coin::Proposer<rand::rngs::ThreadRng> for Cell<bool> {
+impl coin::Proposer<ferric::SampleRng> for Cell<bool> {
     fn new(_data: &coin::ObservedData) -> Self {
         Cell::new(false)
     }
 
-    fn propose(&self, _rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+    fn propose(&self, _rng: &mut ferric::SampleRng) -> coin::Proposal {
         self.set(!self.get());
         let mut proposal = coin::Proposal::new(0.5f64.ln());
         proposal.fair = Some(self.get());

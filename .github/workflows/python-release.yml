@@ -1,0 +1,54 @@
+name: Release Python packages
+
+# Publishes ferric-ppl and ferric-ppl-offline to PyPI when a version tag is
+# pushed. PyPI must trust this workflow for both projects (trusted
+# publishing), with the environment `pypi`.
+on:
+  push:
+    tags: [ "v*" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check the versions match the tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          grep -q "^__version__ = \"$tag\"" python/src/ferric/__init__.py
+          grep -q "^version = \"$tag\"" python/offline/pyproject.toml
+          grep -q "^__version__ = \"$tag\"" python/offline/src/ferric_offline/__init__.py
+          grep -q "^version = \"$tag\"" ferric/Cargo.toml
+          grep -q "ferric-ppl-offline==$tag\"" python/pyproject.toml
+
+      - name: Build sdists and wheels
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist python
+          python -m build --outdir dist python/offline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

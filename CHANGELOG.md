@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+- Added `ferric-ppl`, a Python package (imported as `ferric`) in `python/`.
+  `ferric.compile_model` compiles a model written as a Python string with the
+  user's cargo and caches the result; instances take the constants and
+  observations as keyword arguments; `sample`, `weighted_sample`,
+  `importance_sample` and `importance_sample_debug` return pandas DataFrames.
+  Proposers are compiled with `ferric.compile_proposer`. Also
+  `ferric.to_arviz`, ESS and weighted statistics helpers, `ferric.prefetch()`
+  and an `offline` extra with vendored crates. See `python/README.md` and
+  `docs/design/python-package.md`.
+- Samplers can be seeded: `.seed(n)` on a `ferric::Samples` iterator makes
+  the run reproducible, and a seeded parallel sampler returns the same samples
+  in the same order as a sequential one. Calling `seed` after sampling started
+  panics.
+- **Breaking:** generated samplers use `ferric::SampleRng`, a seedable
+  Xoshiro256++ generator, instead of `rand::rngs::ThreadRng`. Proposers
+  implement `Proposer<SampleRng>` (or stay generic over the `Rng`). Sampling is
+  also slightly faster.
+- `make_model!` generates `Model::info()`, which lists the model's
+  constants, observed variables and queries with their types, index bounds and
+  ranges (`ferric::ModelInfo`), and can write them as JSON.
+- Added `importance_sample_iter_debug_to`, which writes the debug trace to any
+  `std::io::Write` instead of standard output.
+
 ## [0.3.0] - 2026-12-17
 
 - Samplers can draw on several threads: `sample_iter`,

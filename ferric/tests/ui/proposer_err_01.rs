@@ -19,12 +19,12 @@ struct Alternating {
     last: bool,
 }
 
-impl coin::Proposer<rand::rngs::ThreadRng> for Alternating {
+impl coin::Proposer<ferric::SampleRng> for Alternating {
     fn new(_data: &coin::ObservedData) -> Self {
         Alternating { last: false }
     }
 
-    fn propose(&self, _rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+    fn propose(&self, _rng: &mut ferric::SampleRng) -> coin::Proposal {
         self.last = !self.last;
         let mut proposal = coin::Proposal::new(0.5f64.ln());
         proposal.fair = Some(self.last);

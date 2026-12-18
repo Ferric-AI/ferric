@@ -12,8 +12,28 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferric = "0.3"
+ferric = "0.4"
 ```
+
+### From Python
+
+The [`ferric-ppl`](python/README.md) package compiles a model written in a
+Python string with your Rust toolchain and returns samples as pandas
+DataFrames:
+
+```python
+import ferric
+
+Grass = ferric.compile_model("""
+    name grass;
+    use ferric::distributions::Bernoulli;
+    ...
+""")
+df = Grass(grass_wet=True).weighted_sample(100_000, parallelism=8, seed=1)
+ferric.weighted_mean(df["rain"], df["log_weight"])
+```
+
+See [`python/README.md`](python/README.md) for installation and the full API.
 
 ## How it works
 
@@ -174,17 +194,17 @@ struct SignalProposer {
     dist: Normal,
 }
 
-impl signal_is::Proposer<rand::rngs::ThreadRng> for SignalProposer {
+impl signal_is::Proposer<ferric::SampleRng> for SignalProposer {
     fn new(data: &signal_is::ObservedData) -> Self {
         Self {
             dist: Normal::new(data.reading, 1.0).unwrap(),
         }
     }
 
-    fn propose(&self, rng: &mut rand::rngs::ThreadRng) -> signal_is::Proposal {
+    fn propose(&self, rng: &mut ferric::SampleRng) -> signal_is::Proposal {
         let signal = self.dist.sample(rng);
         let log_prob =
-            <Normal as Distribution<rand::rngs::ThreadRng>>::log_prob(&self.dist, &signal);
+            <Normal as Distribution<ferric::SampleRng>>::log_prob(&self.dist, &signal);
         let mut proposal = signal_is::Proposal::new(log_prob);
         proposal.signal = Some(signal);
         proposal
@@ -211,7 +231,8 @@ With worker threads, the iterator works like a semaphore of samples.  Each
 ahead per thread, so a free thread draws the next sample while slower ones are
 still working.  No more than one sample per thread is ever drawn beyond those
 taken, and dropping the iterator stops the threads once their current sample is
-done.  Samples come in the order they are finished.
+done.  Unless the sampler is seeded (below), samples come in the order they are
+finished.
 
 Each worker thread has its own world and random number generator.  The
 constants and observations are copied out of the model once, as on the calling
@@ -264,6 +285,27 @@ run about 2x faster on 2 threads and 3.5x faster on 4; `cargo eval` runs the
 timing in `ferric/tests/eval_parallel_scaling.rs`.  Handing each sample from a
 worker to the caller costs a few microseconds, so models whose samples are much
 cheaper than that are faster on the calling thread.
+
+### Seeding
+
+Call `.seed(n)` on a sampler, before taking any samples, to make a run
+reproducible:
+
+```rust
+model.weighted_sample_iter().seed(42).parallelism(4).take(10_000)
+```
+
+Every sampler draws from `ferric::SampleRng`, which is reseeded from the seed
+and the sample's index before each sample, so sample `i` is the same whichever
+thread draws it.  A seeded parallel sampler returns samples in index order,
+letting each thread draw up to four samples ahead so that one slow sample does
+not stall the rest; with the same seed, any `parallelism` gives the same
+samples as the calling thread alone.  Without `.seed`, the sampler picks a
+random seed.  A proposer implements `Proposer<ferric::SampleRng>`.
+
+`Model::info()` describes a model's constants, observed variables and queries:
+their names, Rust types, index bounds and ranges.  `importance_sample_iter_debug_to`
+writes the importance sampling debug trace to any `std::io::Write`.
 
 ## Indexed random variables
 

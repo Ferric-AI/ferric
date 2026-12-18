@@ -10,5 +10,5 @@ help: consider changing this to be a mutable reference in the `impl` method and 
  8 |
 ...
 17 |
-18 ~     fn propose(&mut self, _rng: &mut rand::rngs::ThreadRng) -> coin::Proposal {
+18 ~     fn propose(&mut self, _rng: &mut ferric::SampleRng) -> coin::Proposal {
    |

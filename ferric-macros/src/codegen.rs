@@ -29,6 +29,11 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
     let mut const_model_args = Vec::<TokenStream>::new();
     let mut shared_fork_inits = Vec::<TokenStream>::new();
     let mut new_checks = Vec::<TokenStream>::new();
+    // Field descriptions for `Model::info()`: constants, then observed
+    // variables, then queries, matching the order of the generated structs.
+    let mut const_infos = Vec::<TokenStream>::new();
+    let mut obs_infos = Vec::<TokenStream>::new();
+    let mut query_infos = Vec::<TokenStream>::new();
 
     // Iterate constants and variables in declaration order, never HashMap
     // order, so generated code is the same on every build.  For variables it
@@ -55,6 +60,21 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             ));
         }
         const_model_fields.push(quote! { pub #const_ident: #ty, });
+        let const_bounds: Vec<TokenStream> = konst
+            .dims
+            .iter()
+            .map(|dim| {
+                let size = size_tokens(dim);
+                quote! { ferric::IndexBound::Exactly(#size) }
+            })
+            .collect();
+        const_infos.push(field_info_tokens(
+            const_ident,
+            quote! { Constant },
+            &ty,
+            const_bounds,
+            konst.range.as_ref(),
+        ));
         observed_data_fields.push(quote! { pub #const_ident: #ty, });
         observed_data_inits.push(quote! { #const_ident: self.#const_ident.clone(), });
         const_new_params.push(quote! { #const_ident: #ty, });
@@ -161,6 +181,13 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             let query_ident = &variable.var_ident;
             let query_type = eval_value_type(variable);
             query_fields.push(quote! { pub #query_ident: #query_type, });
+            query_infos.push(field_info_tokens(
+                query_ident,
+                quote! { Query },
+                &query_type,
+                index_bound_tokens(variable, &ir.variables, &ir.consts),
+                variable.range.as_ref(),
+            ));
             query_sample_fields.push(quote! { #query_ident: self.#eval_var(), });
         }
 
@@ -199,6 +226,13 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             }
             let obs_type = observed_type(&variable.type_ident, variable.indices.len());
             obs_model_fields.push(quote! { pub #obs_ident: #obs_type, });
+            obs_infos.push(field_info_tokens(
+                obs_ident,
+                quote! { Observed },
+                &obs_type,
+                index_bound_tokens(variable, &ir.variables, &ir.consts),
+                variable.range.as_ref(),
+            ));
             observed_data_fields.push(quote! { pub #obs_ident: #obs_type, });
             observed_data_inits.push(quote! { #obs_ident: self.#obs_ident.clone(), });
             obs_new_params.push(quote! { #obs_ident: #obs_type, });
@@ -297,6 +331,8 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         .variables
         .values()
         .any(|v| v.is_observed && !v.is_stochastic);
+    let weighted = !has_det_observed;
+    let model_name = model_ident.to_string();
 
     let weighted_world_structs = if !has_det_observed {
         quote! {
@@ -411,6 +447,8 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 proposer: std::sync::Arc<P>,
                 trace_remaining: usize,
                 trace_index: usize,
+                /// Where traced samples are written.
+                trace_out: Option<Box<dyn std::io::Write + Send>>,
             }
 
             impl<R: rand::Rng, P: Proposer<R>> Iterator for ImportanceWorld<R, P> {
@@ -418,10 +456,20 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
 
                 fn next(&mut self) -> Option<Self::Item> {
                     if self.trace_remaining > 0 {
-                        let sample = self.world.importance_sample_debug(
+                        let mut stdout;
+                        let out: &mut dyn std::io::Write = match &mut self.trace_out {
+                            Some(out) => &mut **out,
+                            None => {
+                                stdout = std::io::stdout();
+                                &mut stdout
+                            }
+                        };
+                        let sample = self.world.importance_sample_debug_to(
                             &*self.proposer,
                             self.trace_index,
+                            out,
                         );
+                        let _ = out.flush();
                         self.trace_remaining -= 1;
                         self.trace_index += 1;
                         Some(sample)
@@ -462,17 +510,21 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             /// worker threads, which share the model's constants and observations.
             pub fn weighted_sample_iter(
                 &self,
-            ) -> ferric::Samples<WeightedWorld<rand::rngs::ThreadRng>> {
+            ) -> ferric::Samples<WeightedWorld<ferric::SampleRng>> {
                 let shared = self.__ferric_shared_world();
-                ferric::Samples::lazy(move |threads| match threads {
-                    None => ferric::Samples::sequential(WeightedWorld(
-                        shared.__ferric_fork(rand::thread_rng()),
-                    )),
+                ferric::Samples::lazy(move |start| match start.threads {
+                    None => ferric::Samples::sequential_streams(
+                        WeightedWorld(shared.__ferric_fork(ferric::sample_rng(start.seed))),
+                        |weighted, index| weighted.0.__ferric_start_sample(index),
+                    ),
                     Some(num_threads) => ferric::Samples::parallel(
                         num_threads,
                         || shared.__ferric_fork(()),
-                        |world| world.__ferric_fork(rand::thread_rng()),
-                        |world| world.weighted_sample(),
+                        move |world| world.__ferric_fork(ferric::sample_rng(start.seed)),
+                        |world, index| {
+                            world.__ferric_start_sample(index);
+                            world.weighted_sample()
+                        },
                     ),
                 })
             }
@@ -492,24 +544,33 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         /// thread draws its proposals from that one proposer.
         pub fn importance_sample_iter<P>(
             &self,
-        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
+        ) -> ferric::Samples<ImportanceWorld<ferric::SampleRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng> + Send + Sync + 'static,
+            P: Proposer<ferric::SampleRng> + Send + Sync + 'static,
         {
             let shared = self.__ferric_shared_world();
             let proposer = std::sync::Arc::new(P::new(&self.observed_data()));
-            ferric::Samples::lazy(move |threads| match threads {
-                None => ferric::Samples::sequential(ImportanceWorld {
-                    world: shared.__ferric_fork(rand::thread_rng()),
-                    proposer,
-                    trace_remaining: 0,
-                    trace_index: 0,
-                }),
+            ferric::Samples::lazy(move |start| match start.threads {
+                None => ferric::Samples::sequential_streams(
+                    ImportanceWorld {
+                        world: shared.__ferric_fork(ferric::sample_rng(start.seed)),
+                        proposer,
+                        trace_remaining: 0,
+                        trace_index: 0,
+                        trace_out: None,
+                    },
+                    |importance, index| importance.world.__ferric_start_sample(index),
+                ),
                 Some(num_threads) => ferric::Samples::parallel(
                     num_threads,
                     || (shared.__ferric_fork(()), std::sync::Arc::clone(&proposer)),
-                    |(world, proposer)| (world.__ferric_fork(rand::thread_rng()), proposer),
-                    |(world, proposer)| world.importance_sample(&**proposer),
+                    move |(world, proposer)| {
+                        (world.__ferric_fork(ferric::sample_rng(start.seed)), proposer)
+                    },
+                    |(world, proposer), index| {
+                        world.__ferric_start_sample(index);
+                        world.importance_sample(&**proposer)
+                    },
                 ),
             })
         }
@@ -517,60 +578,71 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         /// Alias for [`Model::importance_sample_iter`].
         pub fn importance_sampler<P>(
             &self,
-        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
+        ) -> ferric::Samples<ImportanceWorld<ferric::SampleRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng> + Send + Sync + 'static,
+            P: Proposer<ferric::SampleRng> + Send + Sync + 'static,
         {
             self.importance_sample_iter::<P>()
         }
 
-        /// A sequential importance sampler that traces its first
-        /// `samples_to_trace` worlds.
-        fn __ferric_importance_world<P>(
-            &self,
-            samples_to_trace: usize,
-        ) -> ImportanceWorld<rand::rngs::ThreadRng, P>
-        where
-            P: Proposer<rand::rngs::ThreadRng>,
-        {
-            let proposer = std::sync::Arc::new(P::new(&self.observed_data()));
-            ImportanceWorld {
-                world: World::new(
-                    rand::thread_rng(),
-                    #(#const_model_args)*
-                    #(#obs_model_args)*
-                ),
-                proposer,
-                trace_remaining: samples_to_trace,
-                trace_index: 0,
-            }
-        }
-
         /// Returns an importance-sampling iterator that prints a detailed
-        /// trace for the first `samples_to_trace` worlds.
+        /// trace for the first `samples_to_trace` worlds to standard output.
         ///
         /// The trace includes the full proposal object, the model-prior
         /// log-probability terms for proposed values, observed likelihood
         /// terms, sampled stochastic values, and final log weight.  After the
         /// traced prefix, the iterator continues without printing.  It
         /// samples on the calling thread only, so the traces come in order.
+        /// [`Model::importance_sample_iter_debug_to`] writes the trace
+        /// somewhere else.
         pub fn importance_sample_iter_debug<P>(
             &self,
             samples_to_trace: usize,
-        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
+        ) -> ferric::Samples<ImportanceWorld<ferric::SampleRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng>,
+            P: Proposer<ferric::SampleRng> + 'static,
         {
-            ferric::Samples::sequential(self.__ferric_importance_world::<P>(samples_to_trace))
+            self.importance_sample_iter_debug_to::<P, _>(samples_to_trace, std::io::stdout())
+        }
+
+        /// Like [`Model::importance_sample_iter_debug`], but writes the trace
+        /// to `out`.
+        pub fn importance_sample_iter_debug_to<P, W>(
+            &self,
+            samples_to_trace: usize,
+            out: W,
+        ) -> ferric::Samples<ImportanceWorld<ferric::SampleRng, P>>
+        where
+            P: Proposer<ferric::SampleRng> + 'static,
+            W: std::io::Write + Send + 'static,
+        {
+            let world = World::new(
+                (),
+                #(#const_model_args)*
+                #(#obs_model_args)*
+            );
+            let proposer = std::sync::Arc::new(P::new(&self.observed_data()));
+            ferric::Samples::lazy_sequential(move |start| {
+                ferric::Samples::sequential_streams(
+                    ImportanceWorld {
+                        world: world.__ferric_fork(ferric::sample_rng(start.seed)),
+                        proposer,
+                        trace_remaining: samples_to_trace,
+                        trace_index: 0,
+                        trace_out: Some(Box::new(out)),
+                    },
+                    |importance, index| importance.world.__ferric_start_sample(index),
+                )
+            })
         }
 
         /// Alias for [`Model::importance_sample_iter_debug`].
         pub fn importance_sampler_debug<P>(
             &self,
             samples_to_trace: usize,
-        ) -> ferric::Samples<ImportanceWorld<rand::rngs::ThreadRng, P>>
+        ) -> ferric::Samples<ImportanceWorld<ferric::SampleRng, P>>
         where
-            P: Proposer<rand::rngs::ThreadRng>,
+            P: Proposer<ferric::SampleRng> + 'static,
         {
             self.importance_sample_iter_debug::<P>(samples_to_trace)
         }
@@ -639,29 +711,43 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
         where
             P: Proposer<R>,
         {
+            self.importance_sample_debug_to(proposer, trace_index, &mut std::io::stdout())
+        }
+
+        /// Like [`World::importance_sample_debug`], but writes the trace to
+        /// `__ferric_out`.
+        pub fn importance_sample_debug_to<P>(
+            &mut self,
+            proposer: &P,
+            trace_index: usize,
+            __ferric_out: &mut dyn std::io::Write,
+        ) -> WeightedSample
+        where
+            P: Proposer<R>,
+        {
             self.reset_for_importance();
             let proposal = std::sync::Arc::new(proposer.propose(&mut self.rng));
             self.__ferric_proposal = Some(proposal.clone());
-            println!("Ferric importance sample trace #{}", trace_index);
-            println!("proposal:");
-            println!("  log_prob = {:.12}", proposal.log_prob);
+            ferric::__trace!(__ferric_out, "Ferric importance sample trace #{}", trace_index);
+            ferric::__trace!(__ferric_out, "proposal:");
+            ferric::__trace!(__ferric_out, "  log_prob = {:.12}", proposal.log_prob);
             #(#trace_proposal_fields)*
 
             let mut log_weight = -proposal.log_prob;
             let mut model_prior_log_prob = 0.0f64;
             let mut observed_log_prob = 0.0f64;
-            println!("model prior terms for proposed values:");
+            ferric::__trace!(__ferric_out, "model prior terms for proposed values:");
             #(#trace_proposal_prior_log_terms)*
-            println!("model prior log_prob total = {:.12}", model_prior_log_prob);
-            println!("observed likelihood terms:");
+            ferric::__trace!(__ferric_out, "model prior log_prob total = {:.12}", model_prior_log_prob);
+            ferric::__trace!(__ferric_out, "observed likelihood terms:");
             #(#trace_observed_log_terms)*
             #(#trace_det_observation_checks)*
-            println!("observed likelihood log_prob total = {:.12}", observed_log_prob);
-            println!("sampled stochastic values:");
+            ferric::__trace!(__ferric_out, "observed likelihood log_prob total = {:.12}", observed_log_prob);
+            ferric::__trace!(__ferric_out, "sampled stochastic values:");
             #(#trace_sample_fields)*
-            println!("proposal correction -log q = {:.12}", -proposal.log_prob);
-            println!("final log_weight = {:.12}", log_weight);
-            println!();
+            ferric::__trace!(__ferric_out, "proposal correction -log q = {:.12}", -proposal.log_prob);
+            ferric::__trace!(__ferric_out, "final log_weight = {:.12}", log_weight);
+            ferric::__trace!(__ferric_out);
             WeightedSample {
                 log_weight,
                 sample: Sample {
@@ -696,6 +782,23 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
             }
 
             impl Model {
+                /// Describes the model: its name, the name, role and type
+                /// of each constant, observed variable and query, and the
+                /// samplers it has.
+                pub fn info() -> ferric::ModelInfo {
+                    #[allow(unused_imports)]
+                    use ferric::{DescribeKnown as _, DescribeOpaque as _};
+                    ferric::ModelInfo {
+                        name: #model_name,
+                        weighted: #weighted,
+                        fields: vec![
+                            #(#const_infos)*
+                            #(#obs_infos)*
+                            #(#query_infos)*
+                        ],
+                    }
+                }
+
                 /// Returns an iterator of exact posterior samples via
                 /// rejection sampling.
                 ///
@@ -714,17 +817,21 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 /// Samples are drawn on the calling thread; call
                 /// [`ferric::Samples::parallelism`] on the iterator to draw them on
                 /// worker threads, which share the model's constants and observations.
-                pub fn sample_iter(&self) -> ferric::Samples<World<rand::rngs::ThreadRng>> {
+                pub fn sample_iter(&self) -> ferric::Samples<World<ferric::SampleRng>> {
                     let shared = self.__ferric_shared_world();
-                    ferric::Samples::lazy(move |threads| match threads {
-                        None => ferric::Samples::sequential(
-                            shared.__ferric_fork(rand::thread_rng()),
+                    ferric::Samples::lazy(move |start| match start.threads {
+                        None => ferric::Samples::sequential_streams(
+                            shared.__ferric_fork(ferric::sample_rng(start.seed)),
+                            World::__ferric_start_sample,
                         ),
                         Some(num_threads) => ferric::Samples::parallel(
                             num_threads,
                             || shared.__ferric_fork(()),
-                            |world| world.__ferric_fork(rand::thread_rng()),
-                            |world| world.sample(),
+                            move |world| world.__ferric_fork(ferric::sample_rng(start.seed)),
+                            |world, index| {
+                                world.__ferric_start_sample(index);
+                                world.sample()
+                            },
                         ),
                     })
                 }
@@ -768,6 +875,15 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 #(#var_fields)*
                 #(#bound_log_cum_fields)*
                 #(#obs_world_fields)*
+            }
+
+            impl World<ferric::SampleRng> {
+                /// Moves the random number generator to the stream of the
+                /// sample with this index.
+                #[doc(hidden)]
+                pub fn __ferric_start_sample(&mut self, index: u64) {
+                    ferric::start_sample(&mut self.rng, index);
+                }
             }
 
             impl<R: rand::Rng> Iterator for World<R> {
@@ -862,6 +978,90 @@ pub fn codegen(ir: ModelIR) -> TokenStream {
                 #(#eval_methods)*
             }
         }
+    }
+}
+
+/// A `ferric::FieldInfo` expression for one field of `Model` or `Sample`.
+fn field_info_tokens(
+    name: &Ident,
+    role: TokenStream,
+    ty: &TokenStream,
+    index_bounds: Vec<TokenStream>,
+    range: Option<&Bound>,
+) -> TokenStream {
+    let name = name.to_string();
+    let range = match range {
+        Some(bound) => {
+            let size = size_tokens(bound);
+            quote! { Some(#size) }
+        }
+        None => quote! { None },
+    };
+    quote! {
+        ferric::FieldInfo {
+            name: #name,
+            role: ferric::FieldRole::#role,
+            ty: (&&ferric::DescribeProbe::<#ty>::new()).describe_type(),
+            index_bounds: vec![#(#index_bounds),*],
+            range: #range,
+        },
+    }
+}
+
+/// A `ferric::Size` expression for a literal or a constant's name.
+fn size_tokens(bound: &Bound) -> TokenStream {
+    match bound {
+        Bound::Name(ident) => {
+            let name = ident.to_string();
+            quote! { ferric::Size::Constant(#name) }
+        }
+        Bound::Literal(lit) => {
+            let value: u64 = lit.base10_parse().unwrap_or(0);
+            quote! { ferric::Size::Literal(#value) }
+        }
+    }
+}
+
+/// `ferric::IndexBound` expressions for each index of `variable`.
+fn index_bound_tokens(
+    variable: &VariableIR,
+    variables: &HashMap<String, VariableIR>,
+    consts: &HashMap<String, ConstantIR>,
+) -> Vec<TokenStream> {
+    variable
+        .indices
+        .iter()
+        .map(|index| {
+            let upper = &index.upper_ident;
+            let name = upper.to_string();
+            if consts.contains_key(&name) {
+                return quote! { ferric::IndexBound::Exactly(ferric::Size::Constant(#name)) };
+            }
+            match variables.get(&name) {
+                Some(bound) if bound.is_stochastic => {
+                    if let Some(max_const) = &bound.max_const_ident {
+                        let max_name = max_const.to_string();
+                        quote! { ferric::IndexBound::AtMost(ferric::Size::Constant(#max_name)) }
+                    } else if let Some(max) = max_literal(bound.max_expr.as_ref()) {
+                        quote! { ferric::IndexBound::AtMost(ferric::Size::Literal(#max)) }
+                    } else {
+                        quote! { ferric::IndexBound::Variable(#name) }
+                    }
+                }
+                _ => quote! { ferric::IndexBound::Variable(#name) },
+            }
+        })
+        .collect()
+}
+
+/// The value of a `max` annotation that is an integer literal.
+fn max_literal(max: Option<&syn::Expr>) -> Option<u64> {
+    match max? {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(lit),
+            ..
+        }) => lit.base10_parse().ok(),
+        _ => None,
     }
 }
 
@@ -1124,7 +1324,7 @@ fn trace_proposal_field(variable: &VariableIR) -> TokenStream {
     let proposal_ident = &variable.var_ident;
     let label = variable.var_ident.to_string();
     quote! {
-        println!("  {} = {:?}", #label, &proposal.#proposal_ident);
+        ferric::__trace!(__ferric_out, "  {} = {:?}", #label, &proposal.#proposal_ident);
     }
 }
 
@@ -1133,7 +1333,7 @@ fn trace_sample_field(variable: &VariableIR) -> TokenStream {
     let eval_var = format_ident!("eval_{}", variable.var_ident);
     let label = variable.var_ident.to_string();
     quote! {
-        println!("  {} = {:?}", #label, self.#eval_var());
+        ferric::__trace!(__ferric_out, "  {} = {:?}", #label, self.#eval_var());
     }
 }
 
@@ -1223,7 +1423,7 @@ fn trace_scalar_observed_log_term(
         quote! {
             log_weight += f64::NEG_INFINITY;
             observed_log_prob += f64::NEG_INFINITY;
-            println!(
+            ferric::__trace!(__ferric_out,
                 "  likelihood {} observed {:?}: undefined in this world, log_prob = -inf",
                 #label,
                 &self.#obs_field
@@ -1239,7 +1439,7 @@ fn trace_scalar_observed_log_term(
             let __ferric_term = #log_prob_expr;
             log_weight += __ferric_term;
             observed_log_prob += __ferric_term;
-            println!(
+            ferric::__trace!(__ferric_out,
                 "  likelihood {} observed {:?}: log_prob = {:.12}",
                 #label,
                 &self.#obs_field,
@@ -1291,7 +1491,7 @@ fn trace_array_observed_log_term(
             } else {
                 log_weight += f64::NEG_INFINITY;
                 observed_log_prob += f64::NEG_INFINITY;
-                println!("  likelihood {}: undefined in this world, log_prob = -inf", #label);
+                ferric::__trace!(__ferric_out, "  likelihood {}: undefined in this world, log_prob = -inf", #label);
             }
         },
         None => term,
@@ -1329,7 +1529,7 @@ fn trace_array_observed_log_loop(
                 log_weight += f64::NEG_INFINITY;
                 observed_log_prob += f64::NEG_INFINITY;
                 let __ferric_indices = vec![#(#idx_args.to_string()),*].join(", ");
-                println!(
+                ferric::__trace!(__ferric_out,
                     "  likelihood {}[{}] observed {:?}: undefined in this world, log_prob = -inf",
                     #label,
                     __ferric_indices,
@@ -1345,7 +1545,7 @@ fn trace_array_observed_log_loop(
                 log_weight += __ferric_term;
                 observed_log_prob += __ferric_term;
                 let __ferric_indices = vec![#(#idx_args.to_string()),*].join(", ");
-                println!(
+                ferric::__trace!(__ferric_out,
                     "  likelihood {}[{}] observed {:?}: log_prob = {:.12}",
                     #label,
                     __ferric_indices,
@@ -1380,7 +1580,7 @@ fn trace_array_observed_log_loop(
                 if !ferric::ObservesNothing::observes_nothing(#item) {
                     log_weight += f64::NEG_INFINITY;
                     observed_log_prob += f64::NEG_INFINITY;
-                    println!(
+                    ferric::__trace!(__ferric_out,
                         "  likelihood {} observes a cell past index bound `{}`: log_prob = -inf",
                         #label,
                         #bound_name
@@ -1403,7 +1603,7 @@ fn trace_det_observation_check(variable: &VariableIR) -> TokenStream {
         {
             let sampled = self.#eval_var();
             let matched = #matched;
-            println!(
+            ferric::__trace!(__ferric_out,
                 "  deterministic {} observed {:?}, evaluated {:?}: matched = {}",
                 #label,
                 &self.#obs_field,
@@ -1703,7 +1903,7 @@ fn trace_proposal_prior_log_term(
                 let __ferric_term = #log_prob_expr;
                 log_weight += __ferric_term;
                 model_prior_log_prob += __ferric_term;
-                println!(
+                ferric::__trace!(__ferric_out,
                     "  prior {} value {:?}: log_prob = {:.12}",
                     #label,
                     __ferric_proposed_value,
@@ -1779,7 +1979,7 @@ fn trace_proposal_prior_log_loop(
                 log_weight += __ferric_term;
                 model_prior_log_prob += __ferric_term;
                 let __ferric_indices = vec![#(#idx_args.to_string()),*].join(", ");
-                println!(
+                ferric::__trace!(__ferric_out,
                     "  prior {}[{}] value {:?}: log_prob = {:.12}",
                     #label,
                     __ferric_indices,
