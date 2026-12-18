@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
 - Added `ferric-ppl`, a Python package (imported as `ferric`) in `python/`.
   `ferric.compile_model` compiles a model written as a Python string with the
   user's cargo and caches the result; instances take the constants and

@@ -28,7 +28,7 @@ then sample from it::
 Compiling needs Rust (https://rustup.rs). Compiled models are cached.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from ._arviz import to_arviz
 from ._cache import clear_cache

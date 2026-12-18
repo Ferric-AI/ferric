@@ -12,7 +12,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferric = "0.3"
+ferric = "0.4"
 ```
 
 ### From Python

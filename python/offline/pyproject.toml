@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ferric-ppl-offline"
-version = "0.3.0"
+version = "0.4.0"
 description = "The Rust crates ferric-ppl compiles models with, so that it needs no network access."
 readme = "README.md"
 license = "MIT OR Apache-2.0"

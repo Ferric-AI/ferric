@@ -25,7 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 arviz = ["arviz>=0.20"]
-offline = ["ferric-ppl-offline==0.3.0"]
+offline = ["ferric-ppl-offline==0.4.0"]
 
 [project.urls]
 Homepage = "https://github.com/Ferric-AI/ferric"

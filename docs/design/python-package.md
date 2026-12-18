@@ -1,6 +1,6 @@
 # Design: the `ferric-ppl` Python package
 
-Status: implemented (milestones 1–7; the first PyPI release is pending). Last
+Status: implemented; first released in 0.4.0. Last
 updated 2026-12-17.
 
 ## Summary
